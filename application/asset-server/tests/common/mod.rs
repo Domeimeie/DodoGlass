@@ -227,6 +227,14 @@ impl TestApp {
         self.app.drain_tmdb_queue().await.expect("TMDB queue");
     }
 
+    /// Works off the TMDB queue and, at the same time, runs `alongside`
+    /// (e.g. an admin's HTTP request); returns what `alongside` returned
+    /// once both are done.
+    pub async fn drain_tmdb_queue_while<T>(&self, alongside: impl Future<Output = T>) -> T {
+        let ((), answer) = tokio::join!(self.drain_tmdb_queue(), alongside);
+        answer
+    }
+
     /// One rating sweep: queues every Rating older than the maximum age
     /// (7 days by default; see [`start_with`](Self::start_with)), oldest
     /// first. [`drain_tmdb_queue`](Self::drain_tmdb_queue) fetches them.

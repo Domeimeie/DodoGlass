@@ -280,3 +280,87 @@ async fn a_rating_rate_limited_is_fetched_after_the_pause() {
     assert_eq!(since, [("movie 1".into(), 0), ("movie 1".into(), 5000)]);
     assert_eq!(app.get_json("/movies").await[0]["rating"], json!(9.0));
 }
+
+#[tokio::test]
+async fn an_admin_refresh_answers_within_its_request_ahead_of_queued_jobs() {
+    let app = one_at_a_time().await;
+    stale_library(&app, 10).await;
+    app.sweep_ratings().await;
+    let last = app.get_json("/movies").await[1]["id"].clone(); // "Film 10"
+    app.tmdb.add_movie(MovieDetails {
+        rating: rated(9.5, 500),
+        ..movie(10, "Film 10", 2000)
+    });
+    let before = app.tmdb.requests().len();
+
+    let (status, body) = app
+        .drain_tmdb_queue_while(app.send_json(
+            "POST",
+            &format!("/admin/movies/{last}/refresh"),
+            json!({}),
+        ))
+        .await;
+
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let asked = asked_since(&app, before);
+    // The admin's request goes before all but at most the one job already
+    // in flight; that Movie's queued Rating is then not fetched again.
+    let admin = asked.iter().position(|a| a == "movie 10").unwrap();
+    assert!(admin <= 1, "{asked:?}");
+    assert_eq!(asked.len(), 10, "{asked:?}");
+    assert_eq!(app.get_json("/movies").await[1]["rating"], json!(9.5));
+}
+
+#[tokio::test]
+async fn after_a_restart_everything_still_due_is_queued_again_and_done() {
+    let app = one_at_a_time().await;
+    add_movies(&app);
+    // Heat: matched, its Rating 8 days old by the restart.
+    app.finish_transcode(HEAT).await;
+    app.drain_tmdb_queue().await;
+    app.advance(8 * DAY);
+    // Alien: TMDB was down, retried after 30 s.
+    app.tmdb.set_unreachable(true);
+    app.finish_transcode(ALIEN).await;
+    app.drain_tmdb_queue().await;
+    app.tmdb.set_unreachable(false);
+    // The Matrix: placed, but the asset server stops before its lookup.
+    app.finish_transcode(MATRIX).await;
+    app.advance(Duration::from_secs(60));
+    app.tmdb.add_movie(MovieDetails {
+        rating: rated(8.0, 900),
+        ..movie(949, "Heat", 1995)
+    });
+    let before = app.tmdb.requests().len();
+
+    let app = app.restart().await;
+    app.drain_tmdb_queue().await;
+
+    // New first, then the retry, then the Rating.
+    assert_eq!(
+        asked_since(&app, before),
+        [
+            "search_movie The Matrix",
+            "movie 603",
+            "search_movie Alien",
+            "movie 348",
+            "movie 949",
+        ]
+    );
+    let movies = app.get_json("/movies").await;
+    let listed: Vec<_> = movies
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["name"].clone(), m["tmdb_id"].clone()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (json!("Alien"), json!(348)),
+            (json!("Heat"), json!(949)),
+            (json!("The Matrix"), json!(603)),
+        ]
+    );
+    assert_eq!(movies[1]["rating"], json!(8.0));
+}
