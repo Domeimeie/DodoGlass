@@ -191,3 +191,92 @@ async fn a_queued_rating_is_not_fetched_again_after_a_refresh() {
     assert_eq!(asked_since(&app, before), ["movie 1"]);
     assert_eq!(app.get_json("/movies").await[0]["rating"], json!(7.5));
 }
+
+/// `(what, ms after start)` of every request.
+fn timeline(app: &TestApp, start: i64) -> Vec<(String, i64)> {
+    let requests = app.tmdb.requests().into_iter();
+    requests.map(|r| (r.what, r.at_ms - start)).collect()
+}
+
+#[tokio::test]
+async fn a_429_pauses_every_request_for_its_retry_after_and_the_job_is_retried() {
+    let app = one_at_a_time().await;
+    add_movies(&app);
+    let start = app.clock.now_ms();
+    app.tmdb.rate_limit_next(Some(Duration::from_secs(30)));
+
+    app.finish_transcode(MATRIX).await;
+    app.finish_transcode(ALIEN).await;
+    app.drain_tmdb_queue().await;
+
+    // Nothing for 30 s; then the next new entry, then The Matrix again as a
+    // retry.
+    let at = |s: i64| s * 1000;
+    assert_eq!(
+        timeline(&app, start),
+        [
+            ("search_movie The Matrix".into(), 0),
+            ("search_movie Alien".into(), at(30)),
+            ("movie 348".into(), at(30)),
+            ("search_movie The Matrix".into(), at(30)),
+            ("movie 603".into(), at(30)),
+        ]
+    );
+    let movies = app.get_json("/movies").await;
+    let tmdb_ids: Vec<_> = movies
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["tmdb_id"].clone())
+        .collect();
+    assert_eq!(
+        tmdb_ids,
+        [json!(348), json!(603)],
+        "Alien, The Matrix: both matched"
+    );
+    assert_eq!(
+        app.get_json("/admin/needs-review").await,
+        json!({ "movies": [], "shows": [] })
+    );
+}
+
+#[tokio::test]
+async fn a_429_without_retry_after_pauses_for_ten_seconds() {
+    let app = TestApp::start().await;
+    add_movies(&app);
+    let start = app.clock.now_ms();
+    app.tmdb.rate_limit_next(None);
+
+    app.finish_transcode(HEAT).await;
+    app.drain_tmdb_queue().await;
+
+    assert_eq!(
+        timeline(&app, start),
+        [
+            ("search_movie Heat".into(), 0),
+            ("search_movie Heat".into(), 10_000),
+            ("movie 949".into(), 10_000),
+        ]
+    );
+    assert_eq!(app.get_json("/movies").await[0]["tmdb_id"], json!(949));
+}
+
+#[tokio::test]
+async fn a_rating_rate_limited_is_fetched_after_the_pause() {
+    let app = TestApp::start().await;
+    stale_library(&app, 1).await;
+    app.tmdb.add_movie(MovieDetails {
+        rating: rated(9.0, 300),
+        ..movie(1, "Film 1", 2000)
+    });
+    app.sweep_ratings().await;
+    let before = app.tmdb.requests().len();
+    let start = app.clock.now_ms();
+    app.tmdb.rate_limit_next(Some(Duration::from_secs(5)));
+
+    app.drain_tmdb_queue().await;
+
+    let since: Vec<_> = timeline(&app, start).split_off(before);
+    assert_eq!(since, [("movie 1".into(), 0), ("movie 1".into(), 5000)]);
+    assert_eq!(app.get_json("/movies").await[0]["rating"], json!(9.0));
+}
