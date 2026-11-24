@@ -8,14 +8,18 @@ use dodoglass_ids::{Placement, place_upload, task_id_from_key};
 use unicode_normalization::UnicodeNormalization;
 
 use super::media_files::{Manifests, Owner, Placed};
-use super::{Catalogue, media_files, movies, shows};
+use super::{Catalogue, EntryId, media_files, movies, shows};
 
 impl Catalogue {
     /// An output marker in `final` for a Media file the catalogue does not
     /// know: the Media file for input `key` is placed in the Movie or Episode
     /// its path names (an Unassigned media file if the path doesn't fit), and
     /// is Ready with `manifests`. Placing the same key again is idempotent.
-    pub async fn output_seen(&self, key: &str, manifests: Manifests) -> Result<()> {
+    ///
+    /// Returns the entries the Media file was placed in, outermost first (a
+    /// Movie; or a Show, Season and Episode), whether they are new or not:
+    /// the TMDB queue looks up those that have no metadata yet.
+    pub async fn output_seen(&self, key: &str, manifests: Manifests) -> Result<Vec<EntryId>> {
         // The raw key is what `ingest` holds (S3 keys are byte-exact), so it is
         // stored for every bucket call and shown as is. Only placing reads its
         // NFC form, so that a name typed on a Mac and on Linux is the same Movie
@@ -27,10 +31,14 @@ impl Catalogue {
         self.db
             .run(move |conn| {
                 conn.transaction(|conn| {
-                    let (owner, stem) = match place_upload(&nfc) {
+                    let (owner, stem, entries) = match place_upload(&nfc) {
                         Placement::Movie { name, year, label } => {
                             let movie = movies::find_or_create(conn, &name, year)?;
-                            (Some(Owner::Movie(movie)), label)
+                            (
+                                Some(Owner::Movie(movie)),
+                                label,
+                                vec![EntryId::Movie(movie)],
+                            )
                         }
                         Placement::Episode {
                             show,
@@ -45,10 +53,15 @@ impl Catalogue {
                                 season,
                                 episode: number,
                             };
-                            let episode = shows::find_or_create(conn, place)?;
-                            (Some(Owner::Episode(episode)), label)
+                            let ids = shows::find_or_create_ids(conn, place)?;
+                            let entries = vec![
+                                EntryId::Show(ids.show),
+                                EntryId::Season(ids.season),
+                                EntryId::Episode(ids.episode),
+                            ];
+                            (Some(Owner::Episode(ids.episode)), label, entries)
                         }
-                        Placement::Unassigned(_) => (None, file_stem(&nfc).to_string()),
+                        Placement::Unassigned(_) => (None, file_stem(&nfc).to_string(), vec![]),
                     };
                     let placed = Placed {
                         id: &id,
@@ -56,7 +69,8 @@ impl Catalogue {
                         owner,
                         stem: &stem,
                     };
-                    media_files::place_ready(conn, placed, manifests, now)
+                    media_files::place_ready(conn, placed, manifests, now)?;
+                    Ok(entries)
                 })
             })
             .await

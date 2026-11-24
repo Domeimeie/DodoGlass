@@ -17,7 +17,7 @@ const S01E02: &str = "shows/Breaking Bad (2008)/Season 01/S01E02.mkv";
 /// Uploads `key`, lets its transcode finish and runs a TMDB pass.
 async fn ready(app: &TestApp, key: &str) {
     app.finish_transcode(key).await;
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
 }
 
 /// The only listed Show.

@@ -6,47 +6,51 @@
 //!   punctuation. Its details and poster are fetched and stored
 //!   ([`Catalogue::movie_matched`], [`Catalogue::show_matched`]).
 //! - Otherwise **Needs review**, with the top [`CANDIDATES`] results kept.
-//! - **TMDB unavailable** (down, rate limiting): retried with backoff
+//! - **TMDB unavailable** (down, failing): retried with backoff
 //!   ([`FIRST_RETRY`] doubling up to [`MAX_RETRY`]), then hourly for as long
 //!   as the outage lasts: an outage never fills Needs review. The entry keeps
-//!   its folder's name and year meanwhile.
+//!   its folder's name and year meanwhile. **Rate limiting** (HTTP 429) is
+//!   not an outage: the job goes back into the queue as a retry at once, and
+//!   the limiter holds every request back for TMDB's `Retry-After`.
 //! - **Seasons and Episodes** of a matched Show are looked up by number, with
 //!   no search: TMDB's answer, or nothing when it does not know them (their
 //!   number stays their name, they are not in Needs review). Retried with the
 //!   same backoff while TMDB is unavailable. One that appears later is looked
-//!   up by the next pass, without searching the Show again.
+//!   up as soon as it is placed, without searching the Show again.
 //!
-//! - **Ratings** are the exception to "once": the rating sweep
-//!   ([`Matcher::sweep_ratings`], `sweep.rs`) fetches those older than a
-//!   maximum age again (ADR 0005).
+//! - **Ratings** are the exception to "once": the rating sweep queues those
+//!   older than a maximum age, and their jobs fetch them again (`ratings.rs`,
+//!   ADR 0005).
 //!
-//! A pass ([`Matcher::run_once`]) handles every entry that is due: Movies,
-//! then Shows, then the Seasons and Episodes of matched Shows (so a Show
-//! matched in a pass has its Seasons and Episodes filled in by the same
-//! pass). `main` runs one every few seconds, tests call it explicitly.
+//! The matcher does the work of one job of the TMDB queue
+//! ([`Matcher::run_job`], `jobs.rs`, ADR 0007): one entry, whatever is due
+//! for it. A Show that gets a Match queues its Seasons and Episodes. The
+//! worker in `crate::queue` decides which job runs when; an admin's lookups
+//! (`admin.rs`) run at once, within their HTTP request.
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use tokio::sync::OnceCell;
 use tracing::{info, warn};
 
 mod admin;
-mod sweep;
+mod jobs;
+mod ratings;
 
 pub use admin::{AttachNew, Corrected, CorrectionFailed};
-pub use sweep::{RATING_MAX_AGE, RATING_SWEEP_BATCH, RATING_SWEEP_INTERVAL};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::catalogue::{
-    Candidate, Catalogue, EpisodeMatch, LookupDue, MovieMatch, Part, PartLookupDue, SeasonMatch,
-    ShowMatch,
+    Candidate, Catalogue, EntryId, EpisodeMatch, LookupDue, MovieMatch, Part, PartLookupDue,
+    SeasonMatch, ShowMatch,
 };
 use crate::ports::tmdb::{MovieSummary, Rating, SeasonDetails, ShowSummary, Tmdb, TmdbError};
+use crate::queue::{Priority, Queue};
 
 /// How many search results a Movie in Needs review keeps.
 pub const CANDIDATES: usize = 5;
@@ -63,36 +67,52 @@ pub struct Matcher {
     catalogue: Catalogue,
     tmdb: Arc<dyn Tmdb>,
     assets: Arc<dyn ObjectStore>,
+    /// Where rate-limited jobs go back to, and a matched Show's Seasons and
+    /// Episodes go.
+    queue: Queue,
 }
 
-/// The details of the Seasons fetched in one pass, by TMDB Show id and
-/// number (`None`: TMDB does not know it, or refused): a Season and its
-/// Episodes share one request, which also gives the Episodes their Ratings.
-#[derive(Default)]
-struct Seasons(HashMap<(i64, i32), Option<SeasonDetails>>);
+/// Season details already fetched, by TMDB Show id and number (`None`: TMDB
+/// does not know it, or refused): a Season and its Episodes share one
+/// request, which also gives the Episodes their Ratings. Shared by jobs
+/// running at the same time; one of them fetches, the others wait for it.
+#[derive(Clone, Default)]
+pub struct Seasons(Arc<Mutex<HashMap<(i64, i32), SeasonCell>>>);
+
+type SeasonCell = Arc<OnceCell<Option<SeasonDetails>>>;
 
 impl Seasons {
     async fn get(
-        &mut self,
+        &self,
         tmdb: &dyn Tmdb,
         show_tmdb_id: i64,
         number: i32,
-    ) -> Result<Option<&SeasonDetails>, LookupError> {
-        let entry = match self.0.entry((show_tmdb_id, number)) {
-            Entry::Occupied(known) => known.into_mut(),
-            Entry::Vacant(new) => {
-                let details = match tmdb.season(show_tmdb_id, number).await {
-                    Ok(details) => details,
+    ) -> Result<Option<SeasonDetails>, LookupError> {
+        let cell = self
+            .0
+            .lock()
+            .unwrap()
+            .entry((show_tmdb_id, number))
+            .or_default()
+            .clone();
+        let details = cell
+            .get_or_try_init(|| async {
+                match tmdb.season(show_tmdb_id, number).await {
+                    Ok(details) => Ok(details),
                     Err(TmdbError::Rejected(e)) => {
                         warn!(show_tmdb_id, season = number, error = %e, "season refused");
-                        None
+                        Ok(None)
                     }
-                    Err(e) => return Err(e.into()),
-                };
-                new.insert(details)
-            }
-        };
-        Ok(entry.as_ref())
+                    Err(e) => Err(LookupError::from(e)),
+                }
+            })
+            .await?;
+        Ok(details.clone())
+    }
+
+    /// Forgets every Season: the next lookup fetches it again.
+    pub fn clear(&self) {
+        self.0.lock().unwrap().clear();
     }
 }
 
@@ -134,6 +154,9 @@ fn pick_exact(results: Vec<Candidate>, name: &str, year: i32) -> Result<Candidat
 pub enum LookupError {
     /// Worth trying again later (TMDB or the `assets` bucket unavailable).
     Retry(String),
+    /// TMDB rate-limited the request (HTTP 429): queued again at once, the
+    /// limiter waits.
+    RateLimited(String),
     /// Trying again won't help: an admin has to look.
     Review(String),
 }
@@ -142,34 +165,34 @@ impl From<TmdbError> for LookupError {
     fn from(e: TmdbError) -> Self {
         match e {
             TmdbError::Unavailable(_) => LookupError::Retry(e.to_string()),
+            TmdbError::RateLimited { .. } => LookupError::RateLimited(e.to_string()),
             TmdbError::Rejected(_) => LookupError::Review(e.to_string()),
         }
     }
 }
 
 impl Matcher {
-    pub fn new(catalogue: Catalogue, tmdb: Arc<dyn Tmdb>, assets: Arc<dyn ObjectStore>) -> Self {
+    /// `tmdb` should be [`Limited`](crate::queue::Limited): the matcher sends
+    /// its requests as they come.
+    pub fn new(
+        catalogue: Catalogue,
+        tmdb: Arc<dyn Tmdb>,
+        assets: Arc<dyn ObjectStore>,
+        queue: Queue,
+    ) -> Self {
         Matcher {
             catalogue,
             tmdb,
             assets,
+            queue,
         }
     }
 
-    /// Looks up every Movie, Show, Season and Episode that is new or whose
-    /// retry is due.
-    pub async fn run_once(&self) -> Result<()> {
-        for lookup in self.catalogue.movie_lookups_due().await? {
-            self.look_up(lookup).await?;
-        }
-        for lookup in self.catalogue.show_lookups_due().await? {
-            self.look_up_show(lookup).await?;
-        }
-        let mut seasons = Seasons::default();
-        for due in self.catalogue.part_lookups_due().await? {
-            self.look_up_part(due, &mut seasons).await?;
-        }
-        Ok(())
+    /// TMDB rate-limited the lookup of `entry`: it goes back into the queue,
+    /// as a retry; nothing about it is stored.
+    fn rate_limited(&self, entry: EntryId, error: &str) {
+        info!(?entry, %error, "rate limited, queued again");
+        self.queue.push(entry, Priority::Retry);
     }
 
     async fn look_up(&self, lookup: LookupDue) -> Result<()> {
@@ -190,6 +213,10 @@ impl Matcher {
                 self.catalogue
                     .movie_lookup_failed(movie, failed, retry_in)
                     .await
+            }
+            Err(LookupError::RateLimited(e)) => {
+                self.rate_limited(EntryId::Movie(movie), &e);
+                Ok(())
             }
             Err(LookupError::Review(e)) => {
                 warn!(movie, error = %e, "lookup failed, needs review");
@@ -252,6 +279,10 @@ impl Matcher {
                     .show_lookup_failed(show, failed, retry_in)
                     .await
             }
+            Err(LookupError::RateLimited(e)) => {
+                self.rate_limited(EntryId::Show(show), &e);
+                Ok(())
+            }
             Err(LookupError::Review(e)) => {
                 warn!(show, error = %e, "show lookup failed, needs review");
                 self.catalogue.show_needs_review(show, Vec::new()).await
@@ -296,7 +327,7 @@ impl Matcher {
     /// Looks a Season or Episode of a matched Show up by number. TMDB not
     /// knowing it, or refusing, leaves its number as its name: it never
     /// goes to Needs review.
-    async fn look_up_part(&self, due: PartLookupDue, seasons: &mut Seasons) -> Result<()> {
+    async fn look_up_part(&self, due: PartLookupDue, seasons: &Seasons) -> Result<()> {
         let part = due.part;
         let outcome = match part {
             Part::Season { season_id } => match self.find_season(&due, seasons).await {
@@ -320,6 +351,10 @@ impl Matcher {
                     .part_lookup_failed(part, failed, retry_in)
                     .await;
             }
+            LookupError::RateLimited(e) => {
+                self.rate_limited(part.entry(), &e);
+                return Ok(());
+            }
             LookupError::Review(e) => e,
         };
         warn!(?part, error = %refused, "lookup refused, keeping the number as the name");
@@ -334,12 +369,11 @@ impl Matcher {
     async fn find_season(
         &self,
         p: &PartLookupDue,
-        seasons: &mut Seasons,
+        seasons: &Seasons,
     ) -> Result<Option<SeasonMatch>, LookupError> {
         let Some(season) = seasons
             .get(self.tmdb.as_ref(), p.show_tmdb_id, p.season)
             .await?
-            .cloned()
         else {
             return Ok(None);
         };
@@ -355,7 +389,7 @@ impl Matcher {
         &self,
         p: &PartLookupDue,
         number: i32,
-        seasons: &mut Seasons,
+        seasons: &Seasons,
     ) -> Result<Option<EpisodeMatch>, LookupError> {
         let Some(episode) = self.tmdb.episode(p.show_tmdb_id, p.season, number).await? else {
             return Ok(None);
@@ -363,7 +397,7 @@ impl Matcher {
         let season = seasons
             .get(self.tmdb.as_ref(), p.show_tmdb_id, p.season)
             .await?;
-        let rating = episode_rating(season, number);
+        let rating = episode_rating(season.as_ref(), number);
         Ok(Some(EpisodeMatch {
             rating,
             tmdb_id: episode.tmdb_id,

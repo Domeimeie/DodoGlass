@@ -17,7 +17,7 @@ use serde::Serialize;
 
 use super::Catalogue;
 use super::match_state::MatchState;
-use super::metadata::{Candidate, LockedFields, LookupDue};
+use super::metadata::{Candidate, LockedFields};
 use super::ratings::{self, RatingView};
 use super::schema::{
     episode, episode_metadata, season, season_metadata, show, show_candidate, show_metadata,
@@ -341,44 +341,9 @@ pub(super) fn apply_show_match(
 }
 
 impl Catalogue {
-    /// The Shows to look up now: new ones, and those whose retry is due.
-    pub async fn show_lookups_due(&self) -> Result<Vec<LookupDue>> {
-        let now = self.clock.now_ms();
-        self.db
-            .run(move |conn| {
-                let rows: Vec<(i32, String, i32, Option<i32>)> = show::table
-                    .left_join(show_metadata::table)
-                    .filter(
-                        show_metadata::show_id
-                            .is_null()
-                            .or(show_metadata::match_state
-                                .eq(MatchState::Retrying)
-                                .and(show_metadata::retry_at_ms.le(now))),
-                    )
-                    .order(show::id.asc())
-                    .select((
-                        show::id,
-                        show::folder_name,
-                        show::folder_year,
-                        show_metadata::lookup_attempts.nullable(),
-                    ))
-                    .load(conn)?;
-                Ok(rows
-                    .into_iter()
-                    .map(|(id, name, year, attempts)| LookupDue {
-                        id,
-                        name,
-                        year,
-                        failed_attempts: attempts.unwrap_or(0),
-                    })
-                    .collect())
-            })
-            .await
-    }
-
     /// The Show has a Match: every field that is not locked is filled in.
-    /// Its Seasons and Episodes are looked up again by the next
-    /// [`Self::part_lookups_due`]; when the Match is another TMDB Show than
+    /// Its Seasons and Episodes are due for a lookup again
+    /// ([`Self::part_lookups_due_of`]); when the Match is another TMDB Show than
     /// before, what they had from the old one is cleared first (Locked fields
     /// are kept), so nothing of it stays should TMDB not answer.
     pub async fn show_matched(&self, show_id: i32, found: ShowMatch) -> Result<()> {
@@ -510,84 +475,6 @@ impl Catalogue {
                             .collect(),
                     })
                     .collect())
-            })
-            .await
-    }
-
-    /// The Seasons and Episodes of matched Shows to look up now: those not
-    /// looked up yet, and those whose retry is due. Seasons first.
-    pub async fn part_lookups_due(&self) -> Result<Vec<PartLookupDue>> {
-        let now = self.clock.now_ms();
-        self.db
-            .run(move |conn| {
-                #[allow(clippy::type_complexity)]
-                let seasons: Vec<(i32, i32, i32, Option<i64>, Option<i32>)> = season::table
-                    .inner_join(show::table.inner_join(show_metadata::table))
-                    .left_join(season_metadata::table)
-                    .filter(show_metadata::match_state.eq(MatchState::Matched))
-                    .filter(
-                        season_metadata::season_id
-                            .is_null()
-                            .or(season_metadata::match_state
-                                .eq(MatchState::Retrying)
-                                .and(season_metadata::retry_at_ms.le(now))),
-                    )
-                    .order(season::id.asc())
-                    .select((
-                        season::id,
-                        season::show_id,
-                        season::number,
-                        show_metadata::tmdb_id,
-                        season_metadata::lookup_attempts.nullable(),
-                    ))
-                    .load(conn)?;
-                #[allow(clippy::type_complexity)]
-                let episodes: Vec<(i32, i32, i32, i32, Option<i64>, Option<i32>)> = episode::table
-                    .inner_join(
-                        season::table.inner_join(show::table.inner_join(show_metadata::table)),
-                    )
-                    .left_join(episode_metadata::table)
-                    .filter(show_metadata::match_state.eq(MatchState::Matched))
-                    .filter(
-                        episode_metadata::episode_id
-                            .is_null()
-                            .or(episode_metadata::match_state
-                                .eq(MatchState::Retrying)
-                                .and(episode_metadata::retry_at_ms.le(now))),
-                    )
-                    .order(episode::id.asc())
-                    .select((
-                        episode::id,
-                        episode::number,
-                        season::show_id,
-                        season::number,
-                        show_metadata::tmdb_id,
-                        episode_metadata::lookup_attempts.nullable(),
-                    ))
-                    .load(conn)?;
-                let seasons = seasons.into_iter().filter_map(
-                    |(season_id, show_id, number, tmdb, attempts)| {
-                        Some(PartLookupDue {
-                            part: Part::Season { season_id },
-                            show_id,
-                            show_tmdb_id: tmdb?,
-                            season: number,
-                            failed_attempts: attempts.unwrap_or(0),
-                        })
-                    },
-                );
-                let episodes = episodes.into_iter().filter_map(
-                    |(episode_id, number, show_id, season, tmdb, attempts)| {
-                        Some(PartLookupDue {
-                            part: Part::Episode { episode_id, number },
-                            show_id,
-                            show_tmdb_id: tmdb?,
-                            season,
-                            failed_attempts: attempts.unwrap_or(0),
-                        })
-                    },
-                );
-                Ok(seasons.chain(episodes).collect())
             })
             .await
     }

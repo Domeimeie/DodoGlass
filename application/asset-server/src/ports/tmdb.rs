@@ -6,7 +6,8 @@
 //! Seasons and Episodes `search_tv`, `tv`, `season` and `episode`.
 //!
 //! Errors say whether trying again later can help ([`TmdbError::Unavailable`]:
-//! TMDB unreachable, rate limiting or failing) or not ([`TmdbError::Rejected`]).
+//! TMDB unreachable or failing; [`TmdbError::RateLimited`]: HTTP 429, with
+//! how long TMDB asks to wait) or not ([`TmdbError::Rejected`]).
 
 use std::time::Duration;
 
@@ -117,8 +118,11 @@ pub struct EpisodeDetails {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TmdbError {
-    /// Unreachable, rate limiting (429) or failing (5xx): worth retrying later.
+    /// Unreachable or failing (5xx): worth retrying later.
     Unavailable(String),
+    /// Rate limiting (HTTP 429): no request before `retry_after` (its
+    /// `Retry-After` header; `None` when it has none).
+    RateLimited { retry_after: Option<Duration> },
     /// Anything else (unknown id, bad API key, unexpected answer).
     Rejected(String),
 }
@@ -127,6 +131,10 @@ impl std::fmt::Display for TmdbError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TmdbError::Unavailable(e) => write!(f, "TMDB unavailable: {e}"),
+            TmdbError::RateLimited {
+                retry_after: Some(wait),
+            } => write!(f, "TMDB rate limiting, retry after {}s", wait.as_secs()),
+            TmdbError::RateLimited { retry_after: None } => write!(f, "TMDB rate limiting"),
             TmdbError::Rejected(e) => write!(f, "TMDB rejected the request: {e}"),
         }
     }
@@ -305,7 +313,15 @@ async fn send_found(
         .await
         .map_err(|e| TmdbError::Unavailable(format!("{what}: {e}")))?;
     let status = response.status();
-    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(retry_after);
+        return Err(TmdbError::RateLimited { retry_after });
+    }
+    if status.is_server_error() {
         return Err(TmdbError::Unavailable(format!("{what}: {status}")));
     }
     if status == StatusCode::NOT_FOUND {
@@ -319,6 +335,12 @@ async fn send_found(
         .await
         .map_err(|e| TmdbError::Unavailable(format!("{what}: {e}")))?;
     Ok(Some(bytes.to_vec()))
+}
+
+/// A `Retry-After` header in seconds (`"2"`); `None` for anything else
+/// (TMDB sends seconds; an HTTP date falls back to the default wait).
+fn retry_after(header: &str) -> Option<Duration> {
+    header.trim().parse().ok().map(Duration::from_secs)
 }
 
 #[derive(Deserialize)]
@@ -635,6 +657,13 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn retry_after_is_read_in_seconds() {
+        assert_eq!(retry_after("2"), Some(Duration::from_secs(2)));
+        assert_eq!(retry_after(" 10 "), Some(Duration::from_secs(10)));
+        assert_eq!(retry_after("Wed, 21 Oct 2026 07:28:00 GMT"), None);
     }
 
     #[test]

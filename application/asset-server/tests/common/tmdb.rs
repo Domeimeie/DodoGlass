@@ -5,7 +5,10 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use asset_server::ports::clock::{Clock, FakeClock};
 
 use asset_server::ports::tmdb::{
     EpisodeDetails, EpisodeRating, MovieDetails, MovieSummary, Rating, SeasonDetails, ShowDetails,
@@ -13,9 +16,18 @@ use asset_server::ports::tmdb::{
 };
 use async_trait::async_trait;
 
-#[derive(Default)]
 pub struct FakeTmdb {
     state: Mutex<State>,
+    /// The asset server's clock: each request records when it started.
+    clock: Arc<FakeClock>,
+}
+
+/// A request that reached the fake: what was asked, and when (ms of the
+/// fake clock).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Request {
+    pub what: String,
+    pub at_ms: i64,
 }
 
 #[derive(Default)]
@@ -31,6 +43,11 @@ struct State {
     calls: usize,
     searches: usize,
     season_calls: usize,
+    requests: Vec<Request>,
+    in_flight: usize,
+    max_in_flight: usize,
+    /// The next request answers 429, with this `Retry-After`.
+    rate_limit_next: Option<Option<Duration>>,
 }
 
 /// A Movie TMDB knows; `poster` is its image path (`/abc.jpg`).
@@ -88,6 +105,13 @@ pub fn episode(tmdb_id: i64, name: &str, air_date: &str) -> EpisodeDetails {
 }
 
 impl FakeTmdb {
+    pub fn new(clock: Arc<FakeClock>) -> Self {
+        FakeTmdb {
+            state: Mutex::default(),
+            clock,
+        }
+    }
+
     /// Adds a Movie, or replaces the one with the same TMDB id (TMDB's
     /// entry changed).
     pub fn add_movie(&self, movie: MovieDetails) {
@@ -151,9 +175,53 @@ impl FakeTmdb {
         self.state.lock().unwrap().season_calls
     }
 
+    /// Every request so far, in the order they started: `search_movie The
+    /// Matrix`, `movie 603`, `search_tv Breaking Bad`, `tv 1396`, `season
+    /// 1396/1`, `episode 1396/1/2`, `image /abc.jpg`.
+    pub fn requests(&self) -> Vec<Request> {
+        self.state.lock().unwrap().requests.clone()
+    }
+
+    /// What was asked, in order (see [`Self::requests`]).
+    pub fn asked(&self) -> Vec<String> {
+        self.requests().into_iter().map(|r| r.what).collect()
+    }
+
+    /// The most requests that were in flight at the same time.
+    pub fn max_in_flight(&self) -> usize {
+        self.state.lock().unwrap().max_in_flight
+    }
+
+    /// The next request is answered with HTTP 429 (rate limiting), with
+    /// `Retry-After: retry_after` (`None`: without the header).
+    pub fn rate_limit_next(&self, retry_after: Option<Duration>) {
+        self.state.lock().unwrap().rate_limit_next = Some(retry_after);
+    }
+
+    /// Starts request `what`: records it, and stays in flight for a few turns
+    /// of the runtime (as a real request takes a while), so that requests
+    /// can overlap.
+    async fn request(&self, what: String) -> InFlight<'_> {
+        {
+            let mut state = self.state.lock().unwrap();
+            let at_ms = self.clock.now_ms();
+            state.requests.push(Request { what, at_ms });
+            state.in_flight += 1;
+            state.max_in_flight = state.max_in_flight.max(state.in_flight);
+        }
+        let in_flight = InFlight(self);
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        in_flight
+    }
+
     fn call(&self) -> Result<std::sync::MutexGuard<'_, State>, TmdbError> {
         let mut state = self.state.lock().unwrap();
         state.calls += 1;
+        if let Some(retry_after) = state.rate_limit_next.take() {
+            return Err(TmdbError::RateLimited { retry_after });
+        }
         if state.unreachable {
             return Err(TmdbError::Unavailable("connection refused".into()));
         }
@@ -163,6 +231,15 @@ impl FakeTmdb {
     fn search(&self) -> Result<std::sync::MutexGuard<'_, State>, TmdbError> {
         self.state.lock().unwrap().searches += 1;
         self.call()
+    }
+}
+
+/// A request in flight; it ends when dropped.
+struct InFlight<'a>(&'a FakeTmdb);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().in_flight -= 1;
     }
 }
 
@@ -182,6 +259,7 @@ impl Tmdb for FakeTmdb {
     /// Every Movie whose title contains the query's words, whatever its year:
     /// TMDB's `year` filter is lenient too (any release in that year).
     async fn search_movie(&self, name: &str, _year: i32) -> Result<Vec<MovieSummary>, TmdbError> {
+        let _in_flight = self.request(format!("search_movie {name}")).await;
         let state = self.search()?;
         let query = words(name);
         Ok(state
@@ -199,6 +277,7 @@ impl Tmdb for FakeTmdb {
     }
 
     async fn movie(&self, tmdb_id: i64) -> Result<MovieDetails, TmdbError> {
+        let _in_flight = self.request(format!("movie {tmdb_id}")).await;
         let state = self.call()?;
         state
             .movies
@@ -210,6 +289,7 @@ impl Tmdb for FakeTmdb {
 
     /// Every Show whose name contains the query's words, whatever its year.
     async fn search_tv(&self, name: &str, _year: i32) -> Result<Vec<ShowSummary>, TmdbError> {
+        let _in_flight = self.request(format!("search_tv {name}")).await;
         let state = self.search()?;
         let query = words(name);
         Ok(state
@@ -227,6 +307,7 @@ impl Tmdb for FakeTmdb {
     }
 
     async fn tv(&self, tmdb_id: i64) -> Result<ShowDetails, TmdbError> {
+        let _in_flight = self.request(format!("tv {tmdb_id}")).await;
         let state = self.call()?;
         state
             .shows
@@ -238,6 +319,7 @@ impl Tmdb for FakeTmdb {
 
     /// The Season with the Ratings of the Episodes the fake knows in it.
     async fn season(&self, tv_id: i64, number: i32) -> Result<Option<SeasonDetails>, TmdbError> {
+        let _in_flight = self.request(format!("season {tv_id}/{number}")).await;
         self.state.lock().unwrap().season_calls += 1;
         let state = self.call()?;
         let Some(season) = state.seasons.get(&(tv_id, number)) else {
@@ -265,11 +347,15 @@ impl Tmdb for FakeTmdb {
         season: i32,
         episode: i32,
     ) -> Result<Option<EpisodeDetails>, TmdbError> {
+        let _in_flight = self
+            .request(format!("episode {tv_id}/{season}/{episode}"))
+            .await;
         let state = self.call()?;
         Ok(state.episodes.get(&(tv_id, season, episode)).cloned())
     }
 
     async fn image(&self, path: &str) -> Result<Vec<u8>, TmdbError> {
+        let _in_flight = self.request(format!("image {path}")).await;
         let state = self.call()?;
         state
             .images

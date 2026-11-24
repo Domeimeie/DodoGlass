@@ -1,7 +1,7 @@
 //! The rating sweep: Ratings older than the maximum age (7 days by default)
-//! are fetched again, oldest first, a batch at a time; nothing else of an
-//! entry changes (ADR 0005). Tests move the fake clock and trigger a sweep
-//! with `sweep_ratings()`.
+//! are queued, oldest first, and fetched again by the TMDB queue; nothing
+//! else of an entry changes (ADR 0005, ADR 0007). Tests move the fake clock,
+//! trigger a sweep with `sweep_ratings()` and drain the queue.
 
 mod common;
 
@@ -22,10 +22,16 @@ const HEAT: &str = "movies/Heat (1995)/heat.mkv";
 const S01E01: &str = "shows/Breaking Bad (2008)/Season 01/S01E01.mkv";
 const S01E02: &str = "shows/Breaking Bad (2008)/Season 01/S01E02.mkv";
 
-/// Uploads `key`, lets its transcode finish and runs a TMDB pass.
+/// Uploads `key`, lets its transcode finish and works off the TMDB queue.
 async fn ready(app: &TestApp, key: &str) {
     app.finish_transcode(key).await;
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
+}
+
+/// A rating sweep, and the TMDB queue worked off.
+async fn sweep(app: &TestApp) {
+    app.sweep_ratings().await;
+    app.drain_tmdb_queue().await;
 }
 
 /// TMDB knows `title` from `year` as `tmdb_id`, rated `score`.
@@ -76,7 +82,7 @@ async fn a_sweep_refreshes_stale_ratings_and_leaves_fresh_ones_and_everything_el
     let matrix_before = movie_named(&app, "The Matrix").await;
     let alien_before = movie_named(&app, "Alien").await;
 
-    app.sweep_ratings().await;
+    sweep(&app).await;
 
     // The Matrix's Rating is 8 days old: fetched again.
     let matrix = movie_named(&app, "The Matrix").await;
@@ -121,7 +127,7 @@ async fn a_sweep_refreshes_a_shows_episodes_from_one_season_request() {
     app.tmdb.rate_episode(1396, 1, 2, rated(8.2, 202));
     let calls = app.tmdb.calls();
 
-    app.sweep_ratings().await;
+    sweep(&app).await;
 
     // The Show's details and the Season's: none per Episode.
     assert_eq!(app.tmdb.calls() - calls, 2);
@@ -160,7 +166,7 @@ async fn a_sweep_updates_the_rating_of_an_entry_with_locked_fields_and_keeps_the
     app.advance(8 * DAY);
     add_movie(&app, 603, "The Matrix", 1999, 8.4);
 
-    app.sweep_ratings().await;
+    sweep(&app).await;
 
     let listed = movie_named(&app, "Matrix").await;
     assert_eq!(listed["rating"], json!(8.4));
@@ -178,8 +184,8 @@ async fn a_sweep_updates_the_rating_of_an_entry_with_locked_fields_and_keeps_the
 }
 
 #[tokio::test]
-async fn a_sweep_stops_after_its_batch_and_takes_the_oldest_ratings_first() {
-    let app = TestApp::start_with(|config| config.rating_sweep_batch = 2).await;
+async fn a_sweep_fetches_every_stale_rating_oldest_first() {
+    let app = TestApp::start_with(|config| config.tmdb_concurrency = 1).await;
     add_movie(&app, 603, "The Matrix", 1999, 8.2);
     add_movie(&app, 348, "Alien", 1979, 8.1);
     add_movie(&app, 949, "Heat", 1995, 7.9);
@@ -194,14 +200,15 @@ async fn a_sweep_stops_after_its_batch_and_takes_the_oldest_ratings_first() {
     add_movie(&app, 348, "Alien", 1979, 9.1);
     add_movie(&app, 949, "Heat", 1995, 8.9);
 
-    app.sweep_ratings().await;
+    let before = app.tmdb.requests().len();
 
+    sweep(&app).await;
+
+    // No batch: one sweep, all three, the oldest Rating first.
+    let asked = app.tmdb.asked().split_off(before);
+    assert_eq!(asked, ["movie 949", "movie 348", "movie 603"]);
     assert_eq!(movie_named(&app, "Heat").await["rating"], json!(8.9));
     assert_eq!(movie_named(&app, "Alien").await["rating"], json!(9.1));
-    assert_eq!(movie_named(&app, "The Matrix").await["rating"], json!(8.2));
-
-    app.sweep_ratings().await;
-
     assert_eq!(movie_named(&app, "The Matrix").await["rating"], json!(9.2));
 }
 
@@ -214,7 +221,7 @@ async fn tmdb_unreachable_during_a_sweep_keeps_the_rating_and_retries_it() {
     add_movie(&app, 603, "The Matrix", 1999, 8.4);
     app.tmdb.set_unreachable(true);
 
-    app.sweep_ratings().await;
+    sweep(&app).await;
 
     let listed = movie_named(&app, "The Matrix").await;
     assert_eq!(listed["rating"], json!(8.2));
@@ -226,7 +233,7 @@ async fn tmdb_unreachable_during_a_sweep_keeps_the_rating_and_retries_it() {
 
     app.advance(HOUR);
     app.tmdb.set_unreachable(false);
-    app.sweep_ratings().await;
+    sweep(&app).await;
 
     let listed = movie_named(&app, "The Matrix").await;
     assert_eq!(listed["rating"], json!(8.4));
@@ -243,7 +250,7 @@ async fn unmatched_entries_are_not_swept() {
     app.advance(8 * DAY);
     let calls = app.tmdb.calls();
 
-    app.sweep_ratings().await;
+    sweep(&app).await;
 
     assert_eq!(app.tmdb.calls(), calls);
     assert_eq!(movie_named(&app, "The Matrix").await["rating"], Value::Null);

@@ -356,14 +356,14 @@ async fn a_movie_whose_last_media_file_was_removed_is_hidden_and_comes_back_with
     let app = TestApp::start().await;
     app.tmdb.add_movie(movie(603, "The Matrix", 1999));
     upload_ready(&app, MATRIX).await;
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
     let calls = app.tmdb.calls();
 
     delete(&app, &uri(MATRIX)).await;
     assert_eq!(app.get_json("/movies").await, json!([]));
 
     upload_ready(&app, DIRECTORS_CUT).await;
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
 
     let listed = &app.get_json("/movies").await[0];
     assert_eq!(listed["tmdb_id"], json!(603));
@@ -382,7 +382,7 @@ async fn deleting_a_hidden_movie_removes_it_for_good() {
     let app = TestApp::start().await;
     app.tmdb.add_movie(movie(603, "The Matrix", 1999));
     upload_ready(&app, MATRIX).await;
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
     let movie_id = app.get_json("/movies").await[0]["id"].clone();
     delete(&app, &uri(MATRIX)).await;
     let calls = app.tmdb.calls();
@@ -396,7 +396,7 @@ async fn deleting_a_hidden_movie_removes_it_for_good() {
     );
     // A new upload to the same folder is a new Movie, looked up again.
     upload_ready(&app, MATRIX).await;
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
     assert!(app.tmdb.calls() > calls);
 }
 

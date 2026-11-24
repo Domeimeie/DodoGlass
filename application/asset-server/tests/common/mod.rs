@@ -11,8 +11,10 @@
 //!
 //! Nothing runs on a timer: reconcile happens when the test calls
 //! [`TestApp::reconcile`] (or at [`TestApp::restart`], like at a real startup),
-//! TMDB lookups (and their retries) when it calls [`TestApp::match_metadata`],
-//! a rating sweep when it calls [`TestApp::sweep_ratings`].
+//! the TMDB queue is worked off when it calls [`TestApp::drain_tmdb_queue`]
+//! (new entries are queued as they are placed, due retries when it drains),
+//! a rating sweep queues the stale Ratings when it calls
+//! [`TestApp::sweep_ratings`].
 
 #![allow(dead_code)] // each test file uses a different part of the harness
 
@@ -62,7 +64,7 @@ impl TestApp {
     }
 
     /// As [`start`](Self::start), with settings changed by `configure`
-    /// (e.g. `|config| config.rating_sweep_batch = 2`).
+    /// (e.g. `|config| config.tmdb_concurrency = 1`).
     pub async fn start_with(configure: impl FnOnce(&mut Config)) -> Self {
         static NEXT_DB: AtomicU64 = AtomicU64::new(0);
         // A named in-memory database, so that a restart can open it again.
@@ -80,13 +82,9 @@ impl TestApp {
             ..Config::default()
         };
         configure(&mut config);
-        Self::start_on(
-            config,
-            buckets,
-            Arc::new(FakeClock::default()),
-            Arc::new(FakeTmdb::default()),
-        )
-        .await
+        let clock = Arc::new(FakeClock::default());
+        let tmdb = Arc::new(FakeTmdb::new(clock.clone()));
+        Self::start_on(config, buckets, clock, tmdb).await
     }
 
     async fn start_on(
@@ -222,13 +220,16 @@ impl TestApp {
         self.app.reconcile().await.expect("reconcile");
     }
 
-    /// One pass of TMDB lookups: new Movies, and retries that are due.
-    pub async fn match_metadata(&self) {
-        self.app.match_metadata().await.expect("metadata pass");
+    /// Works off the TMDB queue until it is empty: new entries, retries that
+    /// are due (by the fake clock) and queued Ratings, through the rate
+    /// limiter. Its waits move the fake clock instead of taking real time.
+    pub async fn drain_tmdb_queue(&self) {
+        self.app.drain_tmdb_queue().await.expect("TMDB queue");
     }
 
-    /// One rating sweep: up to a batch of the Ratings older than the maximum
-    /// age, oldest first (7 days and 20 by default; see [`start_with`](Self::start_with)).
+    /// One rating sweep: queues every Rating older than the maximum age
+    /// (7 days by default; see [`start_with`](Self::start_with)), oldest
+    /// first. [`drain_tmdb_queue`](Self::drain_tmdb_queue) fetches them.
     pub async fn sweep_ratings(&self) {
         self.app.sweep_ratings().await.expect("rating sweep");
     }

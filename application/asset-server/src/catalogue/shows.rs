@@ -109,8 +109,23 @@ pub(super) struct EpisodePlace<'a> {
     pub episode: u32,
 }
 
+/// The ids of the Show, Season and Episode at a place.
+pub(super) struct EpisodeIds {
+    pub show: i32,
+    pub season: i32,
+    pub episode: i32,
+}
+
 /// The id of the Episode at `place`, created with its Show and Season if new.
 pub(super) fn find_or_create(conn: &mut SqliteConnection, place: EpisodePlace) -> Result<i32> {
+    Ok(find_or_create_ids(conn, place)?.episode)
+}
+
+/// As [`find_or_create`], with the ids of the Show and the Season too.
+pub(super) fn find_or_create_ids(
+    conn: &mut SqliteConnection,
+    place: EpisodePlace,
+) -> Result<EpisodeIds> {
     let year = i32::from(place.year);
     diesel::insert_into(show::table)
         .values((
@@ -146,11 +161,16 @@ pub(super) fn find_or_create(conn: &mut SqliteConnection, place: EpisodePlace) -
         .on_conflict((episode::season_id, episode::number))
         .do_nothing()
         .execute(conn)?;
-    Ok(episode::table
+    let episode_id = episode::table
         .filter(episode::season_id.eq(season_id))
         .filter(episode::number.eq(number))
         .select(episode::id)
-        .first(conn)?)
+        .first(conn)?;
+    Ok(EpisodeIds {
+        show: show_id,
+        season: season_id,
+        episode: episode_id,
+    })
 }
 
 /// The id of the Episode at `place`, if it exists (the Show by its folder

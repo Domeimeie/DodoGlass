@@ -16,7 +16,7 @@ const MATRIX: &str = "movies/The Matrix (1999)/matrix.mkv";
 /// Uploads `key`, lets its transcode finish and runs a TMDB pass.
 async fn ready(app: &TestApp, key: &str) {
     app.finish_transcode(key).await;
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
 }
 
 /// The only listed Movie.
@@ -197,7 +197,7 @@ async fn a_movie_edited_before_its_first_lookup_is_still_looked_up() {
     )
     .await;
 
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
 
     let listed = only_movie(&app).await;
     assert_eq!(listed["tmdb_id"], json!(603));

@@ -8,7 +8,10 @@
 //! - marker there: Ready (also from Missing), with the formats it lists;
 //! - marker gone from a Ready one: Missing;
 //!
-//! and places Media files from markers whose folder it does not know.
+//! and places Media files from markers whose folder it does not know. The
+//! entries a Media file is placed in are queued for TMDB as new (ADR 0007):
+//! those that have metadata already are skipped when their job runs, or get
+//! their Rating fetched if it is stale.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -19,10 +22,13 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use tracing::{info, warn};
 
 use crate::catalogue::{Catalogue, Manifests, MediaFileState, TrackedMediaFile};
+use crate::queue::{Priority, Queue};
 
 #[derive(Clone)]
 pub struct Reconciler {
     catalogue: Catalogue,
+    /// The TMDB queue, which placed entries go to.
+    queue: Queue,
     final_: Arc<dyn ObjectStore>,
     /// The `final` bucket's name, the first part of the manifest keys.
     final_bucket: String,
@@ -43,9 +49,15 @@ pub enum MarkerOutcome {
 }
 
 impl Reconciler {
-    pub fn new(catalogue: Catalogue, final_: Arc<dyn ObjectStore>, final_bucket: &str) -> Self {
+    pub fn new(
+        catalogue: Catalogue,
+        queue: Queue,
+        final_: Arc<dyn ObjectStore>,
+        final_bucket: &str,
+    ) -> Self {
         Reconciler {
             catalogue,
+            queue,
             final_,
             final_bucket: final_bucket.into(),
         }
@@ -134,7 +146,8 @@ impl Reconciler {
             return Ok(());
         }
         let manifests = self.manifests(id, &marker);
-        self.catalogue.output_seen(key, manifests).await?;
+        let entries = self.catalogue.output_seen(key, manifests).await?;
+        self.queue.push_all(entries, Priority::New);
         info!(media_file = %id, %key, "placed from an output marker: ready");
         Ok(())
     }

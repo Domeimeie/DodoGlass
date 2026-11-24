@@ -85,13 +85,17 @@ struct Cli {
     #[arg(long, env = "ASSETS_TMDB_LANGUAGE", default_value = "en-US")]
     tmdb_language: String,
 
-    /// Seconds between two passes looking new Movies, Shows, Seasons and Episodes (and
-    /// due retries) up in TMDB
-    #[arg(long, env = "ASSETS_TMDB_INTERVAL", default_value_t = 10,
-          value_parser = clap::value_parser!(u64).range(1..))]
-    tmdb_interval: u64,
+    /// TMDB requests in flight at most: the TMDB queue's and the admin's together
+    #[arg(long, env = "ASSETS_TMDB_CONCURRENCY", default_value_t = 4,
+          value_parser = clap::value_parser!(u16).range(1..))]
+    tmdb_concurrency: u16,
 
-    /// Ratings (TMDB's user scores) older than this are fetched again by the rating sweep,
+    /// TMDB requests per second at most (image downloads included)
+    #[arg(long, env = "ASSETS_TMDB_RATE", default_value_t = 20,
+          value_parser = clap::value_parser!(u16).range(1..))]
+    tmdb_rate: u16,
+
+    /// Ratings (TMDB's user scores) older than this are queued again by the rating sweep,
     /// e.g. 7d, 36h
     #[arg(long, env = "ASSETS_RATING_MAX_AGE", default_value = "7d",
           value_parser = positive_duration)]
@@ -162,7 +166,8 @@ async fn run(cli: Cli) -> Result<()> {
         database: cli.database.clone(),
         final_bucket: cli.final_bucket,
         rating_max_age: cli.rating_max_age,
-        ..Config::default()
+        tmdb_concurrency: cli.tmdb_concurrency.into(),
+        tmdb_rate: cli.tmdb_rate.into(),
     };
     let tmdb: Arc<dyn Tmdb> = match &cli.tmdb_api_key {
         Some(key) => Arc::new(TmdbClient::new(TmdbSettings::new(key, &cli.tmdb_language))?),
@@ -182,13 +187,15 @@ async fn run(cli: Cli) -> Result<()> {
     app.spawn_marker_listener(events);
     app.spawn_periodic_reconcile(Duration::from_secs(cli.reconcile_interval));
     if cli.tmdb_api_key.is_some() {
-        app.spawn_periodic_matcher(Duration::from_secs(cli.tmdb_interval));
+        app.spawn_tmdb_worker();
         app.spawn_periodic_rating_sweep(cli.rating_sweep_interval);
         info!(
             language = %cli.tmdb_language,
+            concurrency = cli.tmdb_concurrency,
+            rate_per_s = cli.tmdb_rate,
             rating_max_age = %humantime::format_duration(cli.rating_max_age),
             rating_sweep_interval = %humantime::format_duration(cli.rating_sweep_interval),
-            "TMDB lookups and rating sweep on"
+            "TMDB queue and rating sweep on"
         );
     } else {
         warn!("no TMDB API key (--tmdb-api-key): Movies and Shows are not looked up");
@@ -292,12 +299,42 @@ mod tests {
         );
         assert_eq!(
             positive_duration("7d"),
-            Ok(asset_server::matcher::RATING_MAX_AGE)
+            Ok(asset_server::queue::RATING_MAX_AGE)
         );
         assert_eq!(
             positive_duration("1h"),
-            Ok(asset_server::matcher::RATING_SWEEP_INTERVAL)
+            Ok(asset_server::queue::RATING_SWEEP_INTERVAL)
         );
+    }
+
+    #[test]
+    fn the_tmdb_limits_have_environment_variables_and_defaults() {
+        assert_eq!(
+            env_and_default("tmdb_concurrency"),
+            ("ASSETS_TMDB_CONCURRENCY".into(), "4".into())
+        );
+        assert_eq!(
+            env_and_default("tmdb_rate"),
+            ("ASSETS_TMDB_RATE".into(), "20".into())
+        );
+        assert_eq!(asset_server::queue::TMDB_CONCURRENCY, 4);
+        assert_eq!(asset_server::queue::TMDB_RATE, 20);
+        let mut args = REQUIRED.to_vec();
+        args.extend(["--tmdb-concurrency", "2", "--tmdb-rate", "5"]);
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert_eq!((cli.tmdb_concurrency, cli.tmdb_rate), (2, 5));
+        for bad in [["--tmdb-rate", "0"], ["--tmdb-concurrency", "0"]] {
+            let mut args = REQUIRED.to_vec();
+            args.extend(bad);
+            assert!(Cli::try_parse_from(args).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn there_is_no_tmdb_interval_any_more() {
+        let mut args = REQUIRED.to_vec();
+        args.extend(["--tmdb-interval", "10"]);
+        assert!(Cli::try_parse_from(args).is_err());
     }
 
     #[test]

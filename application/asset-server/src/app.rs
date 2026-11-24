@@ -16,6 +16,7 @@ use crate::ports::clock::Clock;
 use crate::ports::marker_events::MarkerEvents;
 use crate::ports::storage::Buckets;
 use crate::ports::tmdb::Tmdb;
+use crate::queue::{self, Limited, Limiter, Queue, Urgency, Worker};
 use crate::reconcile::Reconciler;
 use crate::{http, markers};
 
@@ -27,9 +28,10 @@ pub struct Config {
     pub final_bucket: String,
     /// Ratings older than this are fetched again by the rating sweep.
     pub rating_max_age: Duration,
-    /// How many entries one rating sweep fetches at most (a Season's
-    /// Episodes count as one).
-    pub rating_sweep_batch: usize,
+    /// TMDB requests in flight at most (queued jobs and admins together).
+    pub tmdb_concurrency: usize,
+    /// TMDB requests started per second at most.
+    pub tmdb_rate: usize,
 }
 
 impl Default for Config {
@@ -37,8 +39,9 @@ impl Default for Config {
         Config {
             database: "assets.db".into(),
             final_bucket: "final".into(),
-            rating_max_age: crate::matcher::RATING_MAX_AGE,
-            rating_sweep_batch: crate::matcher::RATING_SWEEP_BATCH,
+            rating_max_age: queue::RATING_MAX_AGE,
+            tmdb_concurrency: queue::TMDB_CONCURRENCY,
+            tmdb_rate: queue::TMDB_RATE,
         }
     }
 }
@@ -47,15 +50,16 @@ pub struct App {
     db: Db,
     catalogue: Catalogue,
     reconciler: Reconciler,
-    matcher: Matcher,
+    /// The admin's lookups: ahead of the queue at the limiter.
+    admin_matcher: Matcher,
+    worker: Worker,
     assets: Arc<dyn object_store::ObjectStore>,
-    rating_max_age: Duration,
-    rating_sweep_batch: usize,
 }
 
 impl App {
     /// Opens the database (running migrations), then reconciles once, so
-    /// that transcodes finished while the asset server was down are found.
+    /// that transcodes finished while the asset server was down are found,
+    /// and fills the TMDB queue with everything due.
     pub async fn start(
         config: Config,
         buckets: Buckets,
@@ -64,69 +68,83 @@ impl App {
     ) -> Result<App> {
         let database = config.database.clone();
         let db = tokio::task::spawn_blocking(move || Db::open(&database)).await??;
-        let catalogue = Catalogue::new(db.clone(), clock, buckets.final_.clone());
-        let reconciler = Reconciler::new(catalogue.clone(), buckets.final_, &config.final_bucket);
-        let matcher = Matcher::new(catalogue.clone(), tmdb, buckets.assets.clone());
+        let catalogue = Catalogue::new(db.clone(), clock.clone(), buckets.final_.clone());
+        let queue = Queue::new();
+        let reconciler = Reconciler::new(
+            catalogue.clone(),
+            queue.clone(),
+            buckets.final_,
+            &config.final_bucket,
+        );
+        let limiter = Arc::new(Limiter::new(
+            clock.clone(),
+            config.tmdb_concurrency,
+            config.tmdb_rate,
+        ));
+        let matcher = |urgency| {
+            let limited = Limited::new(tmdb.clone(), limiter.clone(), urgency);
+            Matcher::new(
+                catalogue.clone(),
+                Arc::new(limited),
+                buckets.assets.clone(),
+                queue.clone(),
+            )
+        };
+        let (queued_matcher, admin_matcher) = (matcher(Urgency::Queued), matcher(Urgency::Admin));
+        let worker = Worker::new(
+            queue,
+            queued_matcher,
+            catalogue.clone(),
+            clock,
+            config.tmdb_concurrency,
+            config.rating_max_age,
+        );
         let app = App {
             db,
             catalogue,
             reconciler,
-            matcher,
+            admin_matcher,
+            worker,
             assets: buckets.assets,
-            rating_max_age: config.rating_max_age,
-            rating_sweep_batch: config.rating_sweep_batch,
         };
         app.reconcile().await?;
+        app.worker.fill_from_catalogue().await?;
         Ok(app)
     }
 
     pub fn router(&self) -> Router {
         let state = http::ApiState {
             catalogue: self.catalogue.clone(),
-            matcher: self.matcher.clone(),
+            matcher: self.admin_matcher.clone(),
         };
         http::router(state).merge(http::images::router(self.assets.clone()))
     }
 
-    /// One pass of TMDB lookups: new Movies, Shows, Seasons and Episodes, and
-    /// retries that are due.
-    pub async fn match_metadata(&self) -> Result<()> {
-        self.matcher.run_once().await
+    /// Works off the TMDB queue until it is empty.
+    pub async fn drain_tmdb_queue(&self) -> Result<()> {
+        self.worker.drain().await
     }
 
-    /// Runs a pass of TMDB lookups now and then every `interval`.
-    pub fn spawn_periodic_matcher(&self, interval: Duration) -> JoinHandle<()> {
-        let matcher = self.matcher.clone();
-        tokio::spawn(async move {
-            let mut ticks = tokio::time::interval(interval);
-            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                ticks.tick().await;
-                if let Err(e) = matcher.run_once().await {
-                    error!(error = format!("{e:#}"), "metadata pass failed");
-                }
-            }
-        })
+    /// Works off the TMDB queue whenever something is queued or a retry is
+    /// due.
+    pub fn spawn_tmdb_worker(&self) -> JoinHandle<()> {
+        self.worker.clone().spawn()
     }
 
-    /// One rating sweep: up to a batch of the Ratings older than the maximum
-    /// age, oldest first.
+    /// One rating sweep: queues every Rating older than the maximum age.
     pub async fn sweep_ratings(&self) -> Result<()> {
-        self.matcher
-            .sweep_ratings(self.rating_max_age, self.rating_sweep_batch)
-            .await
+        self.worker.sweep_ratings().await.map(|_| ())
     }
 
     /// Runs a rating sweep now and then every `interval`.
     pub fn spawn_periodic_rating_sweep(&self, interval: Duration) -> JoinHandle<()> {
-        let matcher = self.matcher.clone();
-        let (max_age, batch) = (self.rating_max_age, self.rating_sweep_batch);
+        let worker = self.worker.clone();
         tokio::spawn(async move {
             let mut ticks = tokio::time::interval(interval);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 ticks.tick().await;
-                if let Err(e) = matcher.sweep_ratings(max_age, batch).await {
+                if let Err(e) = worker.sweep_ratings().await {
                     error!(error = format!("{e:#}"), "rating sweep failed");
                 }
             }

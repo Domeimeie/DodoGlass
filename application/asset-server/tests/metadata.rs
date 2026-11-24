@@ -16,7 +16,7 @@ const MATRIX: &str = "movies/The Matrix (1999)/matrix.mkv";
 /// A Movie upload that is Ready (so listed), with its TMDB lookup done.
 async fn ready_movie(app: &TestApp, key: &str) {
     app.finish_transcode(key).await;
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
 }
 
 #[tokio::test]
@@ -195,7 +195,7 @@ async fn while_tmdb_is_unreachable_the_lookup_is_retried_not_sent_to_review() {
     );
 
     app.tmdb.set_unreachable(false);
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
     assert_eq!(
         app.get_json("/movies").await[0].get("tmdb_id"),
         None,
@@ -203,7 +203,7 @@ async fn while_tmdb_is_unreachable_the_lookup_is_retried_not_sent_to_review() {
     );
 
     app.advance(Duration::from_secs(30));
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
     assert_eq!(app.get_json("/movies").await[0]["tmdb_id"], json!(603));
 }
 
@@ -216,7 +216,7 @@ async fn a_long_outage_keeps_the_movie_retrying_hourly_and_out_of_review() {
     ready_movie(&app, MATRIX).await;
     for _ in 0..(12 * 6) {
         app.advance(Duration::from_secs(5 * 60));
-        app.match_metadata().await;
+        app.drain_tmdb_queue().await;
     }
     assert_eq!(
         app.get_json("/admin/needs-review").await["movies"],
@@ -226,7 +226,7 @@ async fn a_long_outage_keeps_the_movie_retrying_hourly_and_out_of_review() {
 
     app.tmdb.set_unreachable(false);
     app.advance(Duration::from_secs(3600));
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
     assert_eq!(app.get_json("/movies").await[0]["tmdb_id"], json!(603));
 }
 
@@ -250,7 +250,7 @@ async fn a_second_media_file_of_a_matched_movie_does_not_call_tmdb_again() {
 
     ready_movie(&app, "movies/The Matrix (1999)/matrix-directors-cut.mkv").await;
     app.advance(Duration::from_secs(24 * 3600));
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
 
     assert_eq!(app.tmdb.calls(), calls);
     assert_eq!(app.get_json("/movies").await[0]["tmdb_id"], json!(603));

@@ -22,7 +22,7 @@ async fn ready(app: &TestApp, key: &str) {
 /// An Episode upload that is Ready (so listed), with the TMDB lookups done.
 async fn ready_episode(app: &TestApp, key: &str) {
     ready(app, key).await;
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
 }
 
 /// The only listed Show.
@@ -82,7 +82,7 @@ async fn a_match_fills_in_the_existing_seasons_and_episodes() {
     ready(&app, S01E01).await;
     ready(&app, S01E02).await;
 
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
 
     assert_eq!(
         seasons(&app).await,
@@ -251,7 +251,7 @@ async fn images_fall_back_from_episode_to_season_to_show() {
     ready(&app, "shows/Breaking Bad (2008)/Season 02/S02E01.mkv").await;
     ready(&app, "shows/Breaking Bad (2008)/Season 02/S02E02.mkv").await;
 
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
 
     let image = |v: &Value| v["image"].as_str().expect("an image").to_string();
     let bytes = async |key: String| app.get_bytes(&format!("/images/{key}")).await.2;
@@ -327,7 +327,7 @@ async fn a_looked_up_episode_is_not_looked_up_again() {
 
     ready_episode(&app, "shows/Breaking Bad (2008)/Season 01/S01E02.mp4").await;
     app.advance(Duration::from_secs(24 * 3600));
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
 
     assert_eq!(app.tmdb.calls(), calls);
 }
@@ -347,7 +347,7 @@ async fn while_tmdb_is_unreachable_the_show_lookup_is_retried_with_backoff() {
     );
 
     app.tmdb.set_unreachable(false);
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
     assert_eq!(
         only_show(&app).await.get("tmdb_id"),
         None,
@@ -355,7 +355,7 @@ async fn while_tmdb_is_unreachable_the_show_lookup_is_retried_with_backoff() {
     );
 
     app.advance(Duration::from_secs(30));
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
     assert_eq!(only_show(&app).await["tmdb_id"], json!(1396));
     assert_eq!(
         episodes(&app, 1).await[0]["name"],
@@ -372,7 +372,7 @@ async fn a_long_outage_keeps_the_show_retrying_hourly_and_out_of_review() {
     ready_episode(&app, S01E02).await;
     for _ in 0..(12 * 6) {
         app.advance(Duration::from_secs(5 * 60));
-        app.match_metadata().await;
+        app.drain_tmdb_queue().await;
     }
     assert_eq!(
         app.get_json("/admin/needs-review").await["shows"],
@@ -382,7 +382,7 @@ async fn a_long_outage_keeps_the_show_retrying_hourly_and_out_of_review() {
 
     app.tmdb.set_unreachable(false);
     app.advance(Duration::from_secs(3600));
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
     assert_eq!(only_show(&app).await["tmdb_id"], json!(1396));
     assert_eq!(
         episodes(&app, 1).await[0]["name"],
@@ -402,7 +402,7 @@ async fn an_episode_whose_lookup_hits_an_outage_is_retried_then_filled_in() {
 
     app.tmdb.set_unreachable(false);
     app.advance(Duration::from_secs(30));
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
     assert_eq!(
         episodes(&app, 1).await[1]["name"],
         json!("Cat's in the Bag...")
@@ -419,7 +419,7 @@ async fn an_episode_keeps_its_number_through_a_long_outage_and_is_filled_in_afte
     ready_episode(&app, S01E02).await;
     for _ in 0..(12 * 6) {
         app.advance(Duration::from_secs(5 * 60));
-        app.match_metadata().await;
+        app.drain_tmdb_queue().await;
     }
     assert_eq!(episodes(&app, 1).await[1]["name"], json!("Episode 2"));
     assert_eq!(
@@ -429,7 +429,7 @@ async fn an_episode_keeps_its_number_through_a_long_outage_and_is_filled_in_afte
 
     app.tmdb.set_unreachable(false);
     app.advance(Duration::from_secs(3600));
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
     assert_eq!(
         episodes(&app, 1).await[1]["name"],
         json!("Cat's in the Bag...")

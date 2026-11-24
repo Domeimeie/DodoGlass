@@ -15,6 +15,8 @@
 //!   looked up by number;
 //! - [`ratings`]: Ratings (TMDB's user score), never locked and kept
 //!   current by the rating sweep (ADR 0005);
+//! - [`lookups`]: which entries the TMDB queue still has to look up, and
+//!   whether one is due (ADR 0007);
 //! - [`corrections`]: the admin's metadata corrections: fields edited by
 //!   hand (Locked fields), and the entries a picked Match or a refresh
 //!   applies to;
@@ -23,6 +25,7 @@
 
 mod admin;
 mod corrections;
+mod lookups;
 mod match_state;
 mod media_files;
 mod metadata;
@@ -43,6 +46,7 @@ use crate::ports::clock::Clock;
 
 pub use admin::{Change, Entry};
 pub use corrections::{Edited, MovieLookup, PartRefresh, ShowLookup};
+pub use lookups::{EntryId, PendingLookup};
 pub use media_files::{Manifests, MediaFileState, MediaFileStatus, TrackedMediaFile};
 pub use metadata::{
     Candidate, LOCKABLE_FIELDS, LockedFields, LookupDue, MovieMatch, MovieMetadataView,

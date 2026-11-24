@@ -44,7 +44,7 @@ pub enum CorrectionFailed {
 impl From<LookupError> for CorrectionFailed {
     fn from(e: LookupError) -> Self {
         match e {
-            LookupError::Retry(e) => CorrectionFailed::Unavailable(e),
+            LookupError::Retry(e) | LookupError::RateLimited(e) => CorrectionFailed::Unavailable(e),
             LookupError::Review(e) => CorrectionFailed::Rejected(e),
         }
     }
@@ -169,14 +169,12 @@ impl Matcher {
     }
 
     /// Looks up the Seasons and Episodes of Show `show_id` that are due now,
-    /// rather than waiting for the next pass. TMDB failing for one of them
-    /// leaves it to be retried, as in a pass.
+    /// rather than queuing them. TMDB failing for one of them leaves it to be
+    /// retried, as in the queue.
     async fn look_up_parts_of(&self, show_id: i32) -> Result<()> {
-        let mut seasons = Seasons::default();
-        for due in self.catalogue.part_lookups_due().await? {
-            if due.show_id == show_id {
-                self.look_up_part(due, &mut seasons).await?;
-            }
+        let seasons = Seasons::default();
+        for due in self.catalogue.part_lookups_due_of(show_id).await? {
+            self.look_up_part(due, &seasons).await?;
         }
         Ok(())
     }

@@ -1,7 +1,8 @@
 //! Ratings: TMDB's user score and vote count of Movies, Shows and Episodes
 //! (Seasons have none). Every Match and refresh sets the Rating with the
 //! other fields; unlike them it is never a Locked field, and the rating
-//! sweep (`crate::matcher`) keeps it current (ADR 0005). Each Rating records
+//! sweep (`crate::queue`) keeps it current (ADR 0005): it queues the stale
+//! ones, and the TMDB queue fetches them (ADR 0007). Each Rating records
 //! when it was last fetched (`rating_updated_ms`).
 
 use std::collections::BTreeMap;
@@ -11,9 +12,9 @@ use anyhow::Result;
 use diesel::prelude::*;
 use serde::Serialize;
 
-use super::Catalogue;
 use super::match_state::MatchState;
 use super::schema::{episode, episode_metadata, movie_metadata, season, show, show_metadata};
+use super::{Catalogue, EntryId};
 use crate::ports::tmdb::{EpisodeRating, Rating};
 
 /// The field names of a Rating in the API: none of them can be edited or
@@ -59,7 +60,8 @@ pub(super) fn columns(rating: Option<Rating>) -> (Option<f64>, Option<i64>) {
 }
 
 /// An entry whose Rating the sweep fetches again. Only matched entries
-/// have one: the others are never stale.
+/// have one: the others are never stale. The Ratings of Episodes belong to
+/// their Season: one request for all of them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StaleRating {
     Movie {
@@ -83,10 +85,10 @@ pub enum StaleRating {
 /// putting the oldest first.
 type Aged = (Option<i64>, StaleRating);
 
-/// Matched Movies with a Rating fetched before `cutoff` (or never), at most
-/// `limit`, oldest first.
-fn stale_movies(conn: &mut SqliteConnection, cutoff: i64, limit: i64) -> Result<Vec<Aged>> {
-    let rows: Vec<(i32, Option<i64>, Option<i64>)> = movie_metadata::table
+/// Matched Movies (or the one Movie `only`) with a Rating fetched before
+/// `cutoff` (or never), oldest first.
+fn stale_movies(conn: &mut SqliteConnection, cutoff: i64, only: Option<i32>) -> Result<Vec<Aged>> {
+    let mut query = movie_metadata::table
         .filter(movie_metadata::match_state.eq(MatchState::Matched))
         .filter(movie_metadata::tmdb_id.is_not_null())
         .filter(
@@ -100,13 +102,16 @@ fn stale_movies(conn: &mut SqliteConnection, cutoff: i64, limit: i64) -> Result<
             movie_metadata::rating_updated_ms.asc(),
             movie_metadata::movie_id.asc(),
         ))
-        .limit(limit)
         .select((
             movie_metadata::movie_id,
             movie_metadata::tmdb_id,
             movie_metadata::rating_updated_ms,
         ))
-        .load(conn)?;
+        .into_boxed();
+    if let Some(id) = only {
+        query = query.filter(movie_metadata::movie_id.eq(id));
+    }
+    let rows: Vec<(i32, Option<i64>, Option<i64>)> = query.load(conn)?;
     Ok(rows
         .into_iter()
         .filter_map(|(movie_id, tmdb_id, at)| {
@@ -122,8 +127,8 @@ fn stale_movies(conn: &mut SqliteConnection, cutoff: i64, limit: i64) -> Result<
 }
 
 /// As [`stale_movies`], for Shows.
-fn stale_shows(conn: &mut SqliteConnection, cutoff: i64, limit: i64) -> Result<Vec<Aged>> {
-    let rows: Vec<(i32, Option<i64>, Option<i64>)> = show_metadata::table
+fn stale_shows(conn: &mut SqliteConnection, cutoff: i64, only: Option<i32>) -> Result<Vec<Aged>> {
+    let mut query = show_metadata::table
         .filter(show_metadata::match_state.eq(MatchState::Matched))
         .filter(show_metadata::tmdb_id.is_not_null())
         .filter(
@@ -136,13 +141,16 @@ fn stale_shows(conn: &mut SqliteConnection, cutoff: i64, limit: i64) -> Result<V
             show_metadata::rating_updated_ms.asc(),
             show_metadata::show_id.asc(),
         ))
-        .limit(limit)
         .select((
             show_metadata::show_id,
             show_metadata::tmdb_id,
             show_metadata::rating_updated_ms,
         ))
-        .load(conn)?;
+        .into_boxed();
+    if let Some(id) = only {
+        query = query.filter(show_metadata::show_id.eq(id));
+    }
+    let rows: Vec<(i32, Option<i64>, Option<i64>)> = query.load(conn)?;
     Ok(rows
         .into_iter()
         .filter_map(|(show_id, tmdb_id, at)| {
@@ -157,11 +165,11 @@ fn stale_shows(conn: &mut SqliteConnection, cutoff: i64, limit: i64) -> Result<V
         .collect())
 }
 
-/// The Seasons with a matched Episode whose Rating is older than `cutoff`
-/// (or was never fetched), aged by their oldest such Episode, of Shows that
-/// are matched.
-fn stale_seasons(conn: &mut SqliteConnection, cutoff: i64) -> Result<Vec<Aged>> {
-    let rows: Vec<(i32, i32, Option<i64>, Option<i64>)> = episode_metadata::table
+/// The Seasons (or the one Season `only`) with a matched Episode whose
+/// Rating is older than `cutoff` (or was never fetched), aged by their
+/// oldest such Episode, of Shows that are matched.
+fn stale_seasons(conn: &mut SqliteConnection, cutoff: i64, only: Option<i32>) -> Result<Vec<Aged>> {
+    let mut query = episode_metadata::table
         .inner_join(
             episode::table
                 .inner_join(season::table.inner_join(show::table.inner_join(show_metadata::table))),
@@ -180,7 +188,11 @@ fn stale_seasons(conn: &mut SqliteConnection, cutoff: i64) -> Result<Vec<Aged>> 
             show_metadata::tmdb_id,
             episode_metadata::rating_updated_ms,
         ))
-        .load(conn)?;
+        .into_boxed();
+    if let Some(id) = only {
+        query = query.filter(season::id.eq(id));
+    }
+    let rows: Vec<(i32, i32, Option<i64>, Option<i64>)> = query.load(conn)?;
     let mut seasons: BTreeMap<i32, Aged> = BTreeMap::new();
     for (season_id, number, show_tmdb_id, at) in rows {
         let Some(show_tmdb_id) = show_tmdb_id else {
@@ -237,24 +249,49 @@ fn store_episode_ratings(
 }
 
 impl Catalogue {
-    /// Up to `limit` entries whose Rating is older than `max_age` (or was
-    /// never fetched), oldest first: matched Movies and Shows, and Seasons
-    /// with such matched Episodes.
-    pub async fn stale_ratings(&self, max_age: Duration, limit: usize) -> Result<Vec<StaleRating>> {
-        let max_age = i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX);
-        let cutoff = self.clock.now_ms().saturating_sub(max_age);
-        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    /// Every entry whose Rating is older than `max_age` (or was never
+    /// fetched), oldest first: matched Movies and Shows, and Seasons with
+    /// such matched Episodes.
+    pub async fn stale_ratings(&self, max_age: Duration) -> Result<Vec<StaleRating>> {
+        let cutoff = self.rating_cutoff(max_age);
         self.db
             .run(move |conn| {
-                let mut stale = stale_movies(conn, cutoff, limit_i64)?;
-                stale.extend(stale_shows(conn, cutoff, limit_i64)?);
-                stale.extend(stale_seasons(conn, cutoff)?);
+                let mut stale = stale_movies(conn, cutoff, None)?;
+                stale.extend(stale_shows(conn, cutoff, None)?);
+                stale.extend(stale_seasons(conn, cutoff, None)?);
                 // Never fetched (None) sorts first; ties keep Movies, Shows,
                 // Seasons in that order.
                 stale.sort_by_key(|(at, _)| *at);
-                Ok(stale.into_iter().take(limit).map(|(_, s)| s).collect())
+                Ok(stale.into_iter().map(|(_, s)| s).collect())
             })
             .await
+    }
+
+    /// The Rating of `entry` if it is older than `max_age` (or was never
+    /// fetched): a Movie's, a Show's, or a Season's Episodes'. `None` for an
+    /// Episode (its Season's job fetches its Rating).
+    pub async fn stale_rating(
+        &self,
+        entry: EntryId,
+        max_age: Duration,
+    ) -> Result<Option<StaleRating>> {
+        let cutoff = self.rating_cutoff(max_age);
+        self.db
+            .run(move |conn| {
+                let stale = match entry {
+                    EntryId::Movie(id) => stale_movies(conn, cutoff, Some(id))?,
+                    EntryId::Show(id) => stale_shows(conn, cutoff, Some(id))?,
+                    EntryId::Season(id) => stale_seasons(conn, cutoff, Some(id))?,
+                    EntryId::Episode(_) => Vec::new(),
+                };
+                Ok(stale.into_iter().next().map(|(_, s)| s))
+            })
+            .await
+    }
+
+    fn rating_cutoff(&self, max_age: Duration) -> i64 {
+        let max_age = i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX);
+        self.clock.now_ms().saturating_sub(max_age)
     }
 
     /// The sweep fetched Movie `movie_id`'s Rating: only the Rating changes.
@@ -308,7 +345,7 @@ impl Catalogue {
             .await
     }
 
-    /// TMDB refused the sweep's request for `entry` (it no longer knows it):
+    /// TMDB refused the request for `entry`'s Rating (it no longer knows it):
     /// its Rating stays, and is tried again after a maximum age.
     pub async fn rating_kept(&self, entry: StaleRating) -> Result<()> {
         let now = self.clock.now_ms();

@@ -20,7 +20,7 @@ const START: &str = "2026-11-17T00:00:00Z";
 /// Uploads `key`, lets its transcode finish and runs a TMDB pass.
 async fn ready(app: &TestApp, key: &str) {
     app.finish_transcode(key).await;
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
 }
 
 /// The only listed Movie.
@@ -104,7 +104,7 @@ async fn ready_breaking_bad(app: &TestApp) {
         app.finish_transcode(key).await;
     }
     app.reconcile().await;
-    app.match_metadata().await;
+    app.drain_tmdb_queue().await;
 }
 
 /// (rating, votes) of each listed Episode of Season 1.

@@ -225,41 +225,6 @@ pub(super) fn apply_movie_match(
 }
 
 impl Catalogue {
-    /// The Movies to look up now: new ones, and those whose retry is due.
-    pub async fn movie_lookups_due(&self) -> Result<Vec<LookupDue>> {
-        let now = self.clock.now_ms();
-        self.db
-            .run(move |conn| {
-                let rows: Vec<(i32, String, i32, Option<i32>)> = movie::table
-                    .left_join(movie_metadata::table)
-                    .filter(
-                        movie_metadata::movie_id
-                            .is_null()
-                            .or(movie_metadata::match_state
-                                .eq(MatchState::Retrying)
-                                .and(movie_metadata::retry_at_ms.le(now))),
-                    )
-                    .order(movie::id.asc())
-                    .select((
-                        movie::id,
-                        movie::folder_name,
-                        movie::folder_year,
-                        movie_metadata::lookup_attempts.nullable(),
-                    ))
-                    .load(conn)?;
-                Ok(rows
-                    .into_iter()
-                    .map(|(id, name, year, attempts)| LookupDue {
-                        id,
-                        name,
-                        year,
-                        failed_attempts: attempts.unwrap_or(0),
-                    })
-                    .collect())
-            })
-            .await
-    }
-
     /// The Movie has a Match: every field that is not locked is filled in.
     pub async fn movie_matched(&self, movie_id: i32, found: MovieMatch) -> Result<()> {
         let now = self.clock.now_ms();
