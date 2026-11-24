@@ -7,7 +7,8 @@ path the marker records (ADR 0003). A periodic reconcile against `final` catches
 gone outputs (ADR 0001). New Movies and Shows are matched against
 TMDB (a Show's Seasons and Episodes by number), and their images stored in `assets`. Their
 Ratings (TMDB's user score) are kept current by a periodic sweep (ADR 0005). The HTTP API serves
-the catalogue and the images.
+the catalogue and the images. Every TMDB request goes through one prioritised queue and one
+rate limiter (ADR 0007).
 
 Design: [Asset server architecture page](../../docs/architecture/asset-server.md). Terms:
 `GLOSSARY.md` at the repository root.
@@ -46,15 +47,26 @@ run at startup.
 The ingest topic, the status topic and the ingest bucket are no longer settings: the asset server
 does not read them (ADR 0006).
 
-With a TMDB key, a rating sweep fetches the Ratings that have become too old again:
+With a TMDB key, every TMDB request (images included) goes through one queue: new entries first,
+then retries, then Ratings (ADR 0007). New entries are queued as soon as they are placed, so there is
+no lookup interval any more (`ASSETS_TMDB_INTERVAL` and `--tmdb-interval` are gone). One rate
+limiter paces every request; admin actions go ahead of queued jobs:
 
 | Flag | Environment variable | Default | |
 |---|---|---|---|
-| `--rating-max-age` | `ASSETS_RATING_MAX_AGE` | `7d` | Ratings older than this are fetched again |
+| `--tmdb-concurrency` | `ASSETS_TMDB_CONCURRENCY` | `4` | TMDB requests in flight at most |
+| `--tmdb-rate` | `ASSETS_TMDB_RATE` | `20` | TMDB requests started per second at most |
+
+On HTTP 429 every request waits for TMDB's `Retry-After` (10 s without one). A rating sweep queues
+the Ratings that have become too old:
+
+| Flag | Environment variable | Default | |
+|---|---|---|---|
+| `--rating-max-age` | `ASSETS_RATING_MAX_AGE` | `7d` | Ratings older than this are queued again |
 | `--rating-sweep-interval` | `ASSETS_RATING_SWEEP_INTERVAL` | `1h` | time between two sweeps |
 
-Both take a duration such as `7d`, `36h` or `1h 30m`. A sweep fetches at most 20 entries, oldest
-first.
+Both take a duration such as `7d`, `36h` or `1h 30m`. A sweep queues every stale Rating, oldest
+first, behind new entries and retries; the queue and its limiter pace them.
 
 Other tasks (from this folder): `go-task test`, `go-task lint`, `go-task fmt`, `go-task check`
 (fmt, clippy, tests).
@@ -63,13 +75,14 @@ Other tasks (from this folder): `go-task test`, `go-task lint`, `go-task fmt`, `
 
 | Module | What it does |
 |---|---|
-| `catalogue/` | The core: placing finished uploads (`placement.rs`), Media file states (Ready, Missing), Labels and the Default media file per owner (`media_files.rs`), Movies and what viewers see, including which Media file is shown as default (`movies.rs`), Shows, Seasons and Episodes (`shows.rs`), Unassigned media files and attaching them (`unassigned.rs`), TMDB outcomes (`match_state.rs`: the `MatchState` of an entry) and Locked fields of Movies (`metadata.rs`) and of Shows, Seasons and Episodes (`show_metadata.rs`), Ratings and what the rating sweep reads and writes (`ratings.rs`), fields edited by hand (locking them), unlocking, and what a picked Match or refresh applies to (`corrections.rs`), the admin's changes: default, Labels, removing Media files, deleting Hidden entries (`admin.rs`). Everything else goes through it |
-| `ports/` | Marker events (`marker_events.rs`, MQTT in `mqtt_markers.rs` on top of `mqtt_client.rs`), buckets (`storage.rs`), the clock (`clock.rs`), TMDB (`tmdb.rs`: the `Tmdb` trait and the reqwest client) |
+| `catalogue/` | The core: placing finished uploads (`placement.rs`), Media file states (Ready, Missing), Labels and the Default media file per owner (`media_files.rs`), Movies and what viewers see, including which Media file is shown as default (`movies.rs`), Shows, Seasons and Episodes (`shows.rs`), Unassigned media files and attaching them (`unassigned.rs`), TMDB outcomes (`match_state.rs`: the `MatchState` of an entry), what the TMDB queue reads: entries still to look up and whether one is due (`lookups.rs`) and Locked fields of Movies (`metadata.rs`) and of Shows, Seasons and Episodes (`show_metadata.rs`), Ratings, which are stale, and what fetching them writes (`ratings.rs`), fields edited by hand (locking them), unlocking, and what a picked Match or refresh applies to (`corrections.rs`), the admin's changes: default, Labels, removing Media files, deleting Hidden entries (`admin.rs`). Everything else goes through it |
+| `ports/` | Marker events (`marker_events.rs`, MQTT in `mqtt_markers.rs` on top of `mqtt_client.rs`), buckets (`storage.rs`), the clock (`clock.rs`: the time, and waiting for one, which a fake clock does by moving forward), TMDB (`tmdb.rs`: the `Tmdb` trait and the reqwest client; 429 is `RateLimited` with its `Retry-After`) |
 | `markers/` | The marker listener: S3 events for `<id>/source.json` in `final` → `Reconciler::marker_seen` (that one Media file), ack after storing |
-| `reconcile.rs` | Output markers in `final` → Ready, Missing; unseen outputs placed from their marker. One Media file for the marker listener, all of them at startup and periodically |
-| `matcher/` | TMDB lookups for new Movies and Shows (strict Match, Needs review, retries with backoff), Seasons and Episodes of matched Shows by number, image download (`mod.rs`); the lookups an admin asks for: picking a Match, refresh, attaching to a new Movie or Show from a TMDB id (`admin.rs`); the rating sweep (`sweep.rs`) |
-| `http/` | axum routes, one module per part of the API (`movies.rs`, `shows.rs`, `images.rs`), merged in `mod.rs`. Handlers take `State<Catalogue>`, or `State<Matcher>` for what needs TMDB (both from `ApiState`). The admin API is `http/admin/` (`media_files.rs`, `hidden.rs`, `review.rs`, `unassigned.rs`, `corrections.rs`: Match, refresh, edit and unlock), nested under `/admin`: add a module there and merge its `routes()` (paths relative to `/admin`) in `admin/mod.rs` |
-| `app.rs` | Builds everything; used by `main.rs` and by the tests |
+| `reconcile.rs` | Output markers in `final` → Ready, Missing; unseen outputs placed from their marker, their entries queued for TMDB. One Media file for the marker listener, all of them at startup and periodically |
+| `queue/` | The TMDB queue (ADR 0007): jobs by priority, one per entry (`mod.rs`); the worker that works it off, fills it from the catalogue at startup and runs the rating sweep (`worker.rs`); the rate limiter every TMDB request goes through, and `Limited`, a `Tmdb` behind it as an admin's or a queued job's (`limiter.rs`) |
+| `matcher/` | TMDB lookups for new Movies and Shows (strict Match, Needs review, retries with backoff, 429 queued again), Seasons and Episodes of matched Shows by number, image download (`mod.rs`); one queue job: whatever is due for one entry (`jobs.rs`); fetching a stale Rating (`ratings.rs`); the lookups an admin asks for: picking a Match, refresh, attaching to a new Movie or Show from a TMDB id (`admin.rs`) |
+| `http/` | axum routes, one module per part of the API (`movies.rs`, `shows.rs`, `images.rs`), merged in `mod.rs`. Handlers take `State<Catalogue>`, or `State<Matcher>` for what needs TMDB (both from `ApiState`; that Matcher's requests go ahead of queued jobs). The admin API is `http/admin/` (`media_files.rs`, `hidden.rs`, `review.rs`, `unassigned.rs`, `corrections.rs`: Match, refresh, edit and unlock), nested under `/admin`: add a module there and merge its `routes()` (paths relative to `/admin`) in `admin/mod.rs` |
+| `app.rs` | Builds everything (one queue, one limiter, the admin's Matcher and the worker's); used by `main.rs` and by the tests |
 | `db.rs`, `migrations/` | SQLite connection, portable-SQL migrations (ADR 0002) |
 
 ## Writing a scenario test
@@ -113,14 +126,24 @@ What `TestApp` offers:
   (Seasons and Episodes it lacks answer "not found"; adding one again with the same id replaces
   it: "TMDB's entry changed"), `rate_episode(1396, 1, 2, tmdb::rated(8.1, 900))` (an Episode's
   Rating, as its Season's details list it), `add_image(path, bytes)`,
-  `set_unreachable(true)`, `calls()`, `searches()`, `season_calls()`.
-- **Triggers:** `reconcile()`, `match_metadata()` (one pass of TMDB lookups and due retries),
-  `sweep_ratings()` (one rating sweep: the Ratings older than the maximum age, oldest first, up to
-  a batch), `restart()` (same database and buckets, so the startup reconcile runs:
-  "the asset server was down"), `advance(duration)` to move the fake clock (e.g. past the 7-day
-  maximum age before a sweep).
-- **Settings:** `TestApp::start_with(|config| config.rating_sweep_batch = 2)` changes the
-  `app::Config` (also `rating_max_age`); `start()` uses the defaults.
+  `set_unreachable(true)`, `rate_limit_next(Some(duration))` (the next request answers 429 with
+  that `Retry-After`; `None`: without one), `calls()`, `searches()`, `season_calls()`, and what
+  happened in order: `asked()` (`"search_movie The Matrix"`, `"movie 603"`, `"season 1396/1"`,
+  ...), `requests()` (the same with `at_ms`, when each started by the fake clock),
+  `max_in_flight()`. Each fake request stays in flight for a few turns of the runtime, so that
+  concurrent ones overlap.
+- **Triggers:** `reconcile()`, `drain_tmdb_queue()` (works the TMDB queue off until it is empty:
+  the entries placed since, due retries, queued Ratings; nothing runs it otherwise),
+  `drain_tmdb_queue_while(future)` (the same, with e.g. an admin's request running alongside),
+  `sweep_ratings()` (one rating sweep: queues every Rating older than the maximum age, oldest first;
+  drain to fetch them), `restart()` (same database and buckets, so the startup reconcile runs and
+  the queue is filled again from the catalogue: "the asset server was down"), `advance(duration)` to
+  move the fake clock (e.g. past the 7-day maximum age before a sweep). The rate limiter waits on
+  the same fake clock: a wait moves it forward at once, so `requests()` shows the pacing without
+  the test waiting.
+- **Settings:** `TestApp::start_with(|config| config.tmdb_concurrency = 1)` changes the
+  `app::Config` (also `tmdb_rate`, `rating_max_age`); `start()` uses the defaults. With one request
+  at a time, `asked()` is exactly the order of the jobs.
 - **HTTP:** `get(uri)` → `(status, json)`, `get_json(uri)` (asserts 200), `get_bytes(uri)` →
   `(status, content type, body)`, `send_json(method, uri,
   body)`, `request(request)`.
@@ -128,7 +151,8 @@ What `TestApp` offers:
 `finish_transcode` and `send_marker_event` return once the marker listener has acknowledged the
 message, so the next line can rely on it being stored. Each `TestApp` has its own in-memory SQLite database with the real
 migrations, so tests run in parallel. A new port's fake goes into `tests/common/` (like `tmdb.rs`)
-and is passed to `App::start` next to the buckets, the clock and TMDB.
+and is passed to `App::start` next to the buckets, the clock and TMDB (`FakeTmdb::new(clock)`
+shares the test's clock).
 
 Put scenarios in a file per topic (`tests/movies.rs`, `tests/media_files.rs`, `tests/shows.rs`, ...), each starting with
 `mod common;`.

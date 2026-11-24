@@ -181,8 +181,14 @@ Open in a browser or with `curl -s … | python3 -m json.tool`. There is no page
 
 The **Rating** is in `rating` (TMDB's score, 0–10), `votes` and `rating_updated_at` (when it was
 fetched) of each Movie, Show and Episode; all three are `null` until the entry has a Match. It is
-fetched with the Match and kept current by a sweep every hour, which fetches Ratings older than 7
-days again (`--rating-sweep-interval`, `--rating-max-age`).
+fetched with the Match and kept current by a sweep every hour, which queues Ratings older than 7
+days to be fetched again (`--rating-sweep-interval`, `--rating-max-age`).
+
+Every TMDB request goes through one queue (ADR 0007): new uploads are looked up as soon as they are
+placed, before retries and Ratings, at most 4 requests at a time and 20 per second
+(`ASSETS_TMDB_CONCURRENCY`, `ASSETS_TMDB_RATE`; `--tmdb-concurrency`, `--tmdb-rate`).
+`ASSETS_TMDB_INTERVAL` is gone: the variable is ignored and `--tmdb-interval` refused, so drop it
+from a `.env` that still sets it.
 
 A video shows up as soon as its transcode is complete: the transcoder writes `source.json` last,
 RustFS announces it on `dodoglass/final`, and the asset server places it at once (if that message is

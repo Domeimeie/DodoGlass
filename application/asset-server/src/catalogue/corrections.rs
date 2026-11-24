@@ -21,7 +21,8 @@ use super::schema::{
 use super::show_metadata::{EPISODE_LOCKABLE_FIELDS, SEASON_LOCKABLE_FIELDS, SHOW_LOCKABLE_FIELDS};
 use super::{Catalogue, shows};
 
-/// A `retry_at_ms` that is always due: looked up by the next pass.
+/// A `retry_at_ms` that is always due: its next job (or the TMDB queue's next
+/// round) looks it up.
 const DUE: Option<i64> = Some(0);
 
 /// A Movie as a refresh or a picked Match needs it: what to search TMDB for,

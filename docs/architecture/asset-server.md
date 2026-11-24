@@ -8,7 +8,7 @@ belong to them. It plays both the *Library service* and the *Metadata service* o
 [system architecture](architecture.md); they can be split later if enrichment needs its own scaling.
 
 Terms are defined in `GLOSSARY.md` at the repository root; the decisions behind this page are recorded
-in `docs/adr/` (ADR 0001–0006).
+in `docs/adr/` (ADR 0001–0007).
 
 | | |
 |---|---|
@@ -20,7 +20,8 @@ in `docs/adr/` (ADR 0001–0006).
 
 ## Built so far
 
-The tracer bullet (a Movie upload becomes listable), then Shows, TMDB metadata and Ratings.
+The tracer bullet (a Movie upload becomes listable), then Shows, TMDB metadata and Ratings, and one
+prioritised queue for every TMDB request.
 
 - **Marker listener** on `$share/assets/dodoglass/final` (ADR 0006): RustFS publishes every new
   `<id>/source.json` in `final` there (QoS 1). The listener reads the standard S3 part of each
@@ -84,24 +85,33 @@ The tracer bullet (a Movie upload becomes listable), then Shows, TMDB metadata a
   searching by its folder's name and year (`/search/movie`, `/search/tv` with the first-air year). Exactly one result with that year and the same name (ignoring case and punctuation)
   is a **Match**: name, year, imdbID, TMDB id, description and poster are filled in, except
   **Locked fields**, and the **Rating** (`vote_average`, `vote_count`), which is never locked. Otherwise **Needs review** with the top 5 results kept as candidates. While TMDB
-  is unreachable or rate limiting (429, 5xx), the lookup is retried after 30 s, doubling up to 1 h,
+  is unreachable or failing (5xx), the lookup is retried after 30 s, doubling up to 1 h,
   then hourly for as long as the outage lasts: an outage never fills Needs review. The entry stays
-  `retrying` and shows its folder's name and year meanwhile. A
-  pass runs every `--tmdb-interval` seconds (default 10): Movies, then Shows, then the Seasons and
-  Episodes of matched Shows, so a Show's Match fills them in the same pass. The port (`Tmdb` trait,
+  `retrying` and shows its folder's name and year meanwhile. Rate limiting (429) is not an outage:
+  see the TMDB queue below. Every lookup is a job of the
+  [TMDB queue](#tmdb-requests-one-queue), queued as soon as the Media file is placed; a Show's Match
+  queues its Seasons and Episodes. The port (`Tmdb` trait,
   reqwest client, v3 API key or v4 token, `--tmdb-language` default `en-US`) has `search_movie`,
   `movie`, `search_tv`, `tv`, `season`, `episode` and `image`; Show and Episode imdbIDs come from
   `append_to_response=external_ids`. Without `--tmdb-api-key` no lookups run.
+- **TMDB queue** (ADR 0007): one in-memory queue of jobs (one per entry; *new*, then *retry*, then
+  *Rating*, first in, first out within each), one worker running up to `--tmdb-concurrency` jobs at
+  once, and one rate limiter for every TMDB request (images too): at most `--tmdb-concurrency`
+  in flight (default 4) and `--tmdb-rate` per second (default 20), none during a 429's
+  `Retry-After` (10 s without one). Admin actions take the same limiter ahead of queued jobs. The
+  queue is filled again from the catalogue at startup. See
+  [TMDB requests: one queue](#tmdb-requests-one-queue).
 - **Seasons and Episodes** of a matched Show are looked up by number (`/tv/{id}/season/{n}`,
   `/tv/{id}/season/{n}/episode/{e}`), with no search and no Needs review. A Season gets name,
   description and poster, an Episode name, description, still, air date, TMDB id and imdbID, and
-  its Rating from the Season's details, which list every Episode with its score: a pass fetches
-  each Season once and shares it with its Episodes, so no Episode costs a request for its Rating.
+  its Rating from the Season's details, which list every Episode with its score: the worker fetches
+  each Season once while it works the queue off and shares it with its Episodes' jobs, so no
+  Episode costs a request for its Rating (each still costs one for its own details and imdbID).
   One TMDB does not know (404, common for specials) keeps its number as its name. While TMDB is
   unavailable they keep their numbers and are retried with the same backoff, hourly once it is
   capped, until TMDB answers.
-  One that appears later under a matched Show is looked up by the next pass, without searching the
-  Show again. A Show in Needs review leaves its Seasons and Episodes unlooked-up until it has a
+  One that appears later under a matched Show is queued as soon as it is placed, without searching
+  the Show again. A Show in Needs review leaves its Seasons and Episodes unlooked-up until it has a
   Match.
 - **Images:** a matched Movie's, Show's or Season's poster and an Episode's still are downloaded
   once, in its original size, to
@@ -159,9 +169,10 @@ The tracer bullet (a Movie upload becomes listable), then Shows, TMDB metadata a
   (400): the Rating is never a Locked field, and a refresh or Match updates it also on an entry
   with Locked fields. Edits show in the read API also before a Match. An entry edited
   before its first lookup is still looked up (its metadata row is created as due).
-- **Rating sweep:** every `--rating-sweep-interval` (default 1 h) the Ratings older than
-  `--rating-max-age` (default 7 days) are fetched again, oldest first, at most 20 entries per
-  sweep. See [Keeping Ratings current](#keeping-ratings-current).
+- **Rating sweep:** every `--rating-sweep-interval` (default 1 h) all Ratings older than
+  `--rating-max-age` (default 7 days) are queued, oldest first, at the TMDB queue's lowest
+  priority; the queue and its limiter pace them. See
+  [Keeping Ratings current](#keeping-ratings-current).
 - **Database:** SQLite via Diesel, migrations in portable SQL run at startup. Tables so far: `movie`
   (with `folder_name`/`folder_year`, the placement identity, apart from the displayed `name`/`year`)
   and `media_file` (`state` is `ready` or `missing`; a migration removed Processing and Failed
@@ -274,18 +285,22 @@ stateDiagram-v2
 
 ```mermaid
 flowchart TB
-    New["new Movie or Show<br/>(name + year from the folder)"] --> Search["TMDB search: name + year"]
-    Search -->|"TMDB down / rate limited"| Retry["retry with backoff, then hourly<br/>parsed name shown meanwhile"] --> Search
+    New["new Movie or Show<br/>(name + year from the folder)"] -->|"queued as new"| Search["TMDB search: name + year"]
+    Search -->|"TMDB down"| Retry["backoff 30 s, doubling, then hourly<br/>parsed name shown meanwhile"] -->|"queued as retry"| Search
+    Search -->|"429: wait Retry-After"| Search
     Search -->|"exactly one result:<br/>same year, same name"| Match["Match: name, year, imdbID, TMDB id,<br/>description, poster, Rating"]
     Search -->|"none or several"| Review["Needs review<br/>top 5 candidates kept"]
     Review -->|"admin picks one"| Match
-    Match --> Cascade["Seasons + Episodes matched by number<br/>Episode Ratings from the Season's details<br/>not in TMDB: number as name, no review"]
+    Match -->|"queued as new"| Cascade["Seasons + Episodes matched by number<br/>Episode Ratings from the Season's details<br/>not in TMDB: number as name, no review"]
     Match & Cascade -->|"download original image"| Assets[("bucket assets")]
     Edit["admin edits a field"] --> Lock["Locked field:<br/>never overwritten<br/>(a Rating is never locked)"]
-    Refresh["admin: refresh / pick another Match"] --> Search
-    Sweep["rating sweep, hourly:<br/>Ratings older than 7 days"] -->|"Movie, Show, Season details"| Rated["Rating + when fetched<br/>nothing else changes"]
+    Refresh["admin: refresh / pick another Match<br/>(within the request)"] --> Search
+    Sweep["rating sweep, hourly:<br/>all Ratings older than 7 days"] -->|"queued as Rating"| Rated["Movie, Show or Season details:<br/>Rating + when fetched<br/>nothing else changes"]
     Match & Cascade -.->|"a max age later"| Sweep
 ```
+
+Every TMDB request on this chart goes through the [TMDB queue](#tmdb-requests-one-queue) and its
+rate limiter; an admin's go first.
 
 - **Automatic Match** only when exactly one TMDB result has the same year and the same name (ignoring
   case and punctuation). A wrong automatic Match is worse than one waiting for review.
@@ -306,29 +321,86 @@ flowchart TB
 | Season | number, name, description, poster | none |
 | Episode | number, name, description, still, air date, imdbID | from its Season's details, which list every Episode |
 
+## TMDB requests: one queue
+
+All background TMDB work goes through one in-memory queue, worked off by one worker behind one rate
+limiter (ADR 0007), so indexing new uploads is never held up by a Rating sweep and nothing in the
+asset server can exceed TMDB's limits on its own.
+
+```mermaid
+flowchart LR
+    subgraph Producers
+        Placed["Media file placed:<br/>its Movie, or Show, Season, Episode"]
+        Matched["Show matched:<br/>its Seasons and Episodes"]
+        Backoff["TMDB was down:<br/>backoff run out<br/>(30 s, doubling, at most 1 h)"]
+        Limited["HTTP 429"]
+        Sweep["rating sweep, hourly:<br/>every stale Rating"]
+        Startup["startup: everything due,<br/>read from the catalogue"]
+    end
+    subgraph Queue["TMDB queue (in memory, one job per entry)"]
+        direction TB
+        P1["1. new"]
+        P2["2. retry"]
+        P3["3. Rating"]
+    end
+    Placed & Matched --> P1
+    Backoff & Limited --> P2
+    Sweep --> P3
+    Startup --> P1 & P2 & P3
+    P1 & P2 & P3 -->|"highest priority first,<br/>first in, first out within each"| Worker["worker:<br/>up to 4 jobs at once"]
+    Admin["admin action<br/>(within its HTTP request)"] -->|"ahead of queued jobs"| Limiter
+    Worker --> Limiter["rate limiter:<br/>at most 4 in flight, 20 per second,<br/>none during Retry-After"]
+    Limiter --> TMDB(["TMDB: API and images"])
+    Worker -->|"results"| DB[("SQLite:<br/>source of truth")]
+```
+
+- **One job per entry** (Movie, Show, Season or Episode). Queuing an entry that is already queued
+  keeps one job, at the higher of the two priorities: a Rating job for a Movie that is placed again
+  runs once, as new.
+- **A job decides when it runs**, from the catalogue: look the entry up if it is new or its retry
+  is due, else fetch its Rating if that is stale, else nothing (a refresh did it meanwhile). A
+  lookup brings the Rating along. Episodes keep one request each for their details and imdbID; a
+  Season's details are fetched once and shared with its Episodes' jobs.
+- **Priorities:** *new* (entries without metadata), *retry* (backoff run out after TMDB was
+  unreachable, or rate-limited by a 429), *Rating* (the stale Ratings of the sweep). First in,
+  first out within each, so a large import is indexed in upload order.
+- **Rate limiter:** at most `--tmdb-concurrency` (`ASSETS_TMDB_CONCURRENCY`, default 4) requests in
+  flight and `--tmdb-rate` (`ASSETS_TMDB_RATE`, default 20) started in any second, shared by every
+  TMDB request including image downloads. On HTTP 429 every request waits for its `Retry-After`
+  (10 s without one), and the job goes back as *retry*: the entry is neither lost nor sent to Needs
+  review.
+- **Admin actions** (pick a Match, refresh, attach to a new entry from a TMDB id) stay synchronous
+  within their HTTP request, and take the same limiter ahead of any queued job.
+- **The database stays the source of truth.** The queue lives in memory and is filled again at
+  startup with everything due (new, due retries, stale Ratings), so nothing is lost when the asset
+  server stops. Retries not yet due are queued when their backoff runs out.
+- **Tests** drain the queue explicitly (`TestApp::drain_tmdb_queue`); the limiter waits on the
+  injectable clock, so the fake clock moves instead of the test waiting.
+
 ## Keeping Ratings current
 
 Everything above is fetched once; a Rating changes all the time, so it is refreshed periodically
 (ADR 0005). Each Movie, Show and Episode records when its Rating was last fetched.
 
 - **The sweep** runs in the asset server every `--rating-sweep-interval` (`ASSETS_RATING_SWEEP_INTERVAL`,
-  default `1h`), when a TMDB key is set. It takes the Ratings older than `--rating-max-age`
-  (`ASSETS_RATING_MAX_AGE`, default `7d`), oldest first and never-fetched ones before all, at most
-  20 entries per sweep.
+  default `1h`), when a TMDB key is set. It queues every Rating older than `--rating-max-age`
+  (`ASSETS_RATING_MAX_AGE`, default `7d`), oldest first and never-fetched ones before all, at the
+  [TMDB queue](#tmdb-requests-one-queue)'s lowest priority. There is no batch limit: the queue and
+  its limiter pace the requests, and new entries and retries go first.
 - **One request per entry:** a Movie's or Show's details, or a Season's details for all its matched
-  Episodes (they count as one entry). No request per Episode.
+  Episodes (one job for the Season). No request per Episode.
 - **Only Ratings change:** names, descriptions, images and Locked fields stay as they are.
 - **Only matched entries** have a Rating and are swept. Unmatched ones, and Episodes TMDB does not
   know, have `rating: null`.
-- **TMDB unavailable** ends the sweep: the Ratings keep their value and timestamp, so they are still
-  the oldest and the next sweep tries them first (an hour later by default, like the lookups'
-  longest retry). Nothing goes to Needs review. TMDB refusing (it no longer knows the entry) keeps
-  the Rating and records the attempt, so the entry waits a maximum age instead of blocking every
-  sweep.
+- **TMDB unavailable** keeps the Rating with its value and timestamp, so the next sweep queues it
+  again (an hour later by default, like the lookups' longest retry). Nothing goes to Needs review.
+  **Rate limited** (429): the job goes back into the queue as a retry once `Retry-After` is over.
+  TMDB refusing (it no longer knows the entry) keeps the Rating and records the attempt, so the
+  entry waits a maximum age instead of coming back with every sweep.
 - **Cost:** about one request per Movie, Show and Season per maximum age.
 
 Tests run a sweep explicitly (`TestApp::sweep_ratings`) after moving the fake clock past the
-maximum age.
+maximum age, then drain the queue (`TestApp::drain_tmdb_queue`).
 
 ## Data model
 

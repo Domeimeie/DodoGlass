@@ -7,7 +7,7 @@
 //! without a search or review of its own: one TMDB does not know is
 //! `not_found` and keeps its number as its name. No metadata row = not
 //! looked up yet, so a Season or Episode that appears later under a matched
-//! Show is picked up by the next pass.
+//! Show is queued for TMDB as soon as it is placed (ADR 0007).
 
 use std::time::Duration;
 
