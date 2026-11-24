@@ -8,6 +8,7 @@ mod common;
 
 use std::time::Duration;
 
+use asset_server::ports::clock::Clock;
 use asset_server::ports::tmdb::MovieDetails;
 use axum::http::StatusCode;
 use common::TestApp;
@@ -69,6 +70,58 @@ async fn stale_library(app: &TestApp, count: i64) {
     }
     app.drain_tmdb_queue().await;
     app.advance(8 * DAY);
+}
+
+/// The most requests that started within any one second.
+fn most_in_a_second(app: &TestApp) -> usize {
+    let starts: Vec<i64> = app.tmdb.requests().iter().map(|r| r.at_ms).collect();
+    starts
+        .iter()
+        .map(|from| {
+            starts
+                .iter()
+                .filter(|at| (*from..*from + 1000).contains(*at))
+                .count()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn requests_stay_within_the_concurrency_and_the_rate() {
+    let app = TestApp::start_with(|config| {
+        config.tmdb_concurrency = 2;
+        config.tmdb_rate = 5;
+    })
+    .await;
+    let start = app.clock.now_ms();
+
+    stale_library(&app, 12).await;
+
+    let requests = app.tmdb.requests();
+    assert_eq!(requests.len(), 24, "a search and the details per Movie");
+    assert_eq!(app.tmdb.max_in_flight(), 2, "two at once, never more");
+    assert_eq!(most_in_a_second(&app), 5);
+    // 24 requests at 5 a second: the last starts after 4 seconds (of the
+    // fake clock: the limiter's waits move it).
+    assert_eq!(requests[23].at_ms - start, 4000);
+    assert_eq!(app.get_json("/movies").await.as_array().unwrap().len(), 12);
+    assert!(
+        app.get_json("/movies").await[11]["tmdb_id"].is_number(),
+        "all matched"
+    );
+}
+
+#[tokio::test]
+async fn by_default_at_most_four_requests_are_in_flight_and_twenty_a_second() {
+    let app = TestApp::start().await;
+
+    stale_library(&app, 30).await;
+
+    assert_eq!(app.tmdb.requests().len(), 60);
+    let most = app.tmdb.max_in_flight();
+    assert!((2..=4).contains(&most), "{most} in flight");
+    assert_eq!(most_in_a_second(&app), 20);
 }
 
 /// What was asked of TMDB after the first `before` requests.

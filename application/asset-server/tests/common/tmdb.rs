@@ -210,7 +210,7 @@ impl FakeTmdb {
             state.max_in_flight = state.max_in_flight.max(state.in_flight);
         }
         let in_flight = InFlight(self);
-        for _ in 0..3 {
+        for _ in 0..50 {
             tokio::task::yield_now().await;
         }
         in_flight
