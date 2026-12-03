@@ -12,9 +12,9 @@ transcoder stays completely stateless.
    **Queued**. The transcoders keep taking uploads from the same topic themselves, so transcoding
    does not depend on the asset server.
 2. **No message, no work:** before it starts, a transcoder publishes `accepted` (with its worker id)
-   on `dodoglass/jobs` and waits for the broker's confirmation. Without it, it does not start and
-   leaves the upload unacknowledged, so the broker hands it out again. The job becomes **Running** on
-   that worker.
+   on `dodoglass/jobs` and waits for the broker's confirmation. Without it (after two retries), it
+   does not start, leaves the upload unacknowledged and, once its running tasks are finished, starts a
+   new session, so the broker hands the upload out again. The job becomes **Running** on that worker.
 3. **Finish:** with the output complete, the transcoder publishes `completed` (input key and eTag,
    manifests) on `dodoglass/jobs` and waits for the confirmation; only then does it delete the input
    and acknowledge the upload. The job becomes **Done**, the Media file **Ready**, and the asset

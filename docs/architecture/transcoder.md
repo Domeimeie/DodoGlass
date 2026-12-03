@@ -224,9 +224,9 @@ the key, see [Task ids](#task-ids).
 
 | Step | Without the broker's confirmation |
 |---|---|
-| 1. publish `accepted` on `dodoglass/jobs` | not started; the upload message stays unacknowledged |
+| 1. publish `accepted` on `dodoglass/jobs` | tried twice more (after 5 s, 20 s); then not started, the upload is handed back |
 | 2. transcode every format | |
-| 3. publish `completed` (or `failed`) | the input stays, the upload message stays unacknowledged |
+| 3. publish `completed` (or `failed`) | the input stays, the upload is handed back |
 | 4. delete the input, acknowledge the upload message | |
 
 ```json
@@ -365,6 +365,9 @@ flowchart LR
   Messages that are not valid tasks are acknowledged right away (redelivering them would not help).
   A task whose job event was not confirmed *disarms* its handle: its message is never acknowledged,
   so the broker hands it out again once this session ends.
+- **Hand-back:** so that it does not wait for a lost connection, the service then finishes its
+  running tasks, ends its session (a normal disconnect: no last will) and reconnects. Tasks still
+  queued from the old session are dropped; the broker hands them out again too.
 - **Reconnects:** on a new connection the worker subscribes again and republishes its registration.
   Packet ids start over with every connection, so an acknowledgement for a message from an earlier
   connection is *not* sent: it could hit a different message.
