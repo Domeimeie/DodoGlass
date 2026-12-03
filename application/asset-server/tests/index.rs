@@ -5,7 +5,7 @@ mod common;
 use common::TestApp;
 
 #[tokio::test]
-async fn the_root_is_a_page_that_links_every_endpoint() {
+async fn the_root_is_a_page_that_links_the_api_reference_and_the_lists() {
     let app = TestApp::start().await;
 
     let (status, content_type, body) = app.get_bytes("/").await;
@@ -17,6 +17,8 @@ async fn the_root_is_a_page_that_links_every_endpoint() {
         "a page, not JSON"
     );
     for link in [
+        "/api-docs",
+        "/openapi.json",
         "/movies",
         "/shows",
         "/admin/needs-review",
