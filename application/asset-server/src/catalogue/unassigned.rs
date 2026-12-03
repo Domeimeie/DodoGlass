@@ -6,6 +6,7 @@ use anyhow::Result;
 use diesel::prelude::*;
 use dodoglass_ids::{Placement, UnassignedReason, place_upload};
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 use super::match_state::MatchState;
 use super::media_files::Owner;
@@ -15,7 +16,8 @@ use super::show_metadata::{ShowMatch, apply_show_match};
 use super::{Catalogue, media_files, movies, shows};
 
 /// An Unassigned media file, as the admin API lists it.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = UnassignedMediaFile)]
 pub struct UnassignedView {
     pub id: String,
     /// The upload key, byte for byte as uploaded.
@@ -69,7 +71,7 @@ fn attached(label: Option<String>) -> Result<Attached> {
 
 /// Where an admin attaches an Unassigned media file: an existing Movie or
 /// Episode, named as in the upload layout (the name and year of its folder).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachTo {
     Movie {

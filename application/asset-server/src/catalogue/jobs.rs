@@ -16,6 +16,7 @@ use anyhow::Result;
 use diesel::prelude::*;
 use dodoglass_ids::{ObjectVersion, task_id_from_key};
 use serde::Serialize;
+use utoipa::ToSchema;
 
 use super::Catalogue;
 use super::ratings::timestamp;
@@ -25,7 +26,7 @@ use super::schema::transcode_job;
 /// Failed and waits for an admin.
 pub const MAX_ATTEMPTS: i32 = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum JobState {
     Queued,
@@ -62,7 +63,8 @@ impl JobState {
 }
 
 /// A job, as the admin API shows it.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = TranscodeJob)]
 pub struct JobView {
     pub id: String,
     /// The upload key, byte for byte.

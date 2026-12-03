@@ -1,18 +1,22 @@
 //! Read API for Movies.
 
+use axum::Json;
 use axum::extract::State;
-use axum::routing::get;
-use axum::{Json, Router};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 use super::ApiError;
 use super::ApiState;
 use crate::catalogue::{Catalogue, MovieView};
 
-pub fn routes() -> Router<ApiState> {
-    Router::new().route("/movies", get(list))
+pub fn routes() -> OpenApiRouter<ApiState> {
+    OpenApiRouter::new().routes(routes!(list))
 }
 
-/// `GET /movies`: the Movies that are not Hidden.
+/// The Movies that are not Hidden, with their Ready Media files.
+#[utoipa::path(get, path = "/movies", tag = "read", responses(
+    (status = 200, description = "The Movies", body = Vec<MovieView>),
+))]
 async fn list(State(catalogue): State<Catalogue>) -> Result<Json<Vec<MovieView>>, ApiError> {
     Ok(Json(catalogue.visible_movies().await?))
 }

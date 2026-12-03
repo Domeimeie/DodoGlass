@@ -125,7 +125,7 @@ impl App {
             matcher: self.admin_matcher.clone(),
             jobs: self.jobs.clone(),
         };
-        http::router(state).merge(http::images::router(self.assets.clone()))
+        http::router(state, self.assets.clone())
     }
 
     /// Works off the TMDB queue until it is empty.

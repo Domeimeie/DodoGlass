@@ -8,6 +8,7 @@
 use anyhow::Result;
 use diesel::prelude::*;
 use serde::Serialize;
+use utoipa::ToSchema;
 
 use super::Catalogue;
 use super::media_files::READY;
@@ -16,7 +17,8 @@ use super::ratings::RatingView;
 use super::schema::{episode, media_file, season, show};
 use super::show_metadata::{self, ShowMetadataView};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = Show)]
 pub struct ShowView {
     pub id: i32,
     pub name: String,
@@ -26,7 +28,8 @@ pub struct ShowView {
     pub metadata: ShowMetadataView,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = Season)]
 pub struct SeasonView {
     pub number: i32,
     /// From TMDB, or [`season_name`] of the number.
@@ -38,7 +41,8 @@ pub struct SeasonView {
     pub image: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = Episode)]
 pub struct EpisodeView {
     pub number: i32,
     /// From TMDB, or [`episode_name`] of the number.

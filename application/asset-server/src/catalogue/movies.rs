@@ -4,13 +4,15 @@
 use anyhow::Result;
 use diesel::prelude::*;
 use serde::Serialize;
+use utoipa::ToSchema;
 
 use super::Catalogue;
 use super::media_files::{Manifests, READY};
 use super::metadata::{self, MovieMetadataView};
 use super::schema::{media_file, movie};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = Movie)]
 pub struct MovieView {
     pub id: i32,
     pub name: String,
@@ -21,7 +23,8 @@ pub struct MovieView {
     pub metadata: MovieMetadataView,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = MediaFile)]
 pub struct MediaFileView {
     pub id: String,
     pub label: String,

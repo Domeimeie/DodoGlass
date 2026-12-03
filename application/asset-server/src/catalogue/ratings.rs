@@ -11,6 +11,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use anyhow::Result;
 use diesel::prelude::*;
 use serde::Serialize;
+use utoipa::ToSchema;
 
 use super::match_state::MatchState;
 use super::schema::{episode, episode_metadata, movie_metadata, season, show, show_metadata};
@@ -23,7 +24,8 @@ pub const RATING_FIELDS: [&str; 3] = ["rating", "votes", "rating_updated_at"];
 
 /// The Rating part of a Movie, Show or Episode in the read API: always
 /// there, `null` without a Rating.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, ToSchema)]
+#[schema(as = Rating)]
 pub struct RatingView {
     /// TMDB's score, 0–10.
     pub rating: Option<f64>,

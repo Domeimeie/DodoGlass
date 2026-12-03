@@ -7,6 +7,7 @@ use anyhow::Result;
 use diesel::prelude::*;
 use diesel::sqlite::Sqlite;
 use serde::Serialize;
+use utoipa::ToSchema;
 
 use super::Catalogue;
 use super::schema::media_file;
@@ -15,7 +16,7 @@ pub(super) const READY: &str = "ready";
 pub(super) const MISSING: &str = "missing";
 
 /// A Media file's state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaFileState {
     Ready,
@@ -72,7 +73,7 @@ pub struct TrackedMediaFile {
 }
 
 /// The state of one Media file, for the admin API.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct MediaFileStatus {
     pub id: String,
     /// The upload key, byte for byte as uploaded.
@@ -83,7 +84,7 @@ pub struct MediaFileStatus {
 
 /// The manifest keys of a Ready Media file (`<final bucket>/<id>/...`), for
 /// the formats it was transcoded to.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, ToSchema)]
 pub struct Manifests {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hls: Option<String>,

@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as UriPath, State};
 use axum::http::header;
@@ -11,12 +10,13 @@ use axum::routing::get;
 use futures_util::TryStreamExt;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
+use utoipa_axum::router::OpenApiRouter;
 
 use super::ApiError;
 
 /// The image routes, with the `assets` bucket as their state.
-pub fn router(assets: Arc<dyn ObjectStore>) -> Router {
-    Router::new()
+pub fn routes(assets: Arc<dyn ObjectStore>) -> OpenApiRouter {
+    OpenApiRouter::<Arc<dyn ObjectStore>>::new()
         .route("/images/{*key}", get(image))
         .with_state(assets)
 }

@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::Result;
 use diesel::prelude::*;
 use serde::Serialize;
+use utoipa::ToSchema;
 
 use super::match_state::MatchState;
 use super::ratings::{self, RatingView};
@@ -80,7 +81,7 @@ pub struct MovieMatch {
 }
 
 /// One of the TMDB results kept for an entry in Needs review.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct Candidate {
     pub tmdb_id: i64,
     pub name: String,
@@ -94,7 +95,8 @@ pub struct Candidate {
 
 /// The metadata part of a Movie in the read API; absent until a Match or an
 /// admin's edit.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+#[schema(as = MovieMetadata)]
 pub struct MovieMetadataView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tmdb_id: Option<i64>,
@@ -110,7 +112,7 @@ pub struct MovieMetadataView {
 }
 
 /// A Movie in Needs review, as the admin API lists it.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct NeedsReviewMovie {
     pub id: i32,
     pub name: String,

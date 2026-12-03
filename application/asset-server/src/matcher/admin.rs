@@ -5,13 +5,14 @@
 
 use anyhow::Result;
 use serde::Deserialize;
+use utoipa::ToSchema;
 
 use super::{LookupError, Matcher, Seasons};
 use crate::catalogue::{Attached, Entry, PartRefresh};
 
 /// A new Movie or Episode an admin attaches an Unassigned media file to,
 /// created from a TMDB id.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachNew {
     NewMovie {

@@ -8,6 +8,7 @@ use anyhow::Result;
 use diesel::dsl::{exists, not};
 use diesel::prelude::*;
 use serde::Serialize;
+use utoipa::ToSchema;
 
 use super::Catalogue;
 use super::media_files::READY;
@@ -15,7 +16,7 @@ use super::schema::{episode, media_file, movie, season, show};
 use super::show_metadata;
 use super::shows::{episode_name, season_name};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct HiddenEntries {
     pub movies: Vec<HiddenTitle>,
     pub shows: Vec<HiddenTitle>,
@@ -24,14 +25,14 @@ pub struct HiddenEntries {
 }
 
 /// A Hidden Movie or Show.
-#[derive(Debug, Clone, Serialize, Queryable)]
+#[derive(Debug, Clone, Serialize, Queryable, ToSchema)]
 pub struct HiddenTitle {
     pub id: i32,
     pub name: String,
     pub year: i32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct HiddenSeason {
     pub show: i32,
     pub show_name: String,
@@ -39,7 +40,7 @@ pub struct HiddenSeason {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct HiddenEpisode {
     pub show: i32,
     pub show_name: String,

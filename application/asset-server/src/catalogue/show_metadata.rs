@@ -14,6 +14,7 @@ use std::time::Duration;
 use anyhow::Result;
 use diesel::prelude::*;
 use serde::Serialize;
+use utoipa::ToSchema;
 
 use super::Catalogue;
 use super::match_state::MatchState;
@@ -88,7 +89,7 @@ pub struct EpisodeMatch {
 }
 
 /// A Show in Needs review, as the admin API lists it.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct NeedsReviewShow {
     pub id: i32,
     pub name: String,
@@ -98,7 +99,8 @@ pub struct NeedsReviewShow {
 
 /// The metadata part of a Show in the read API; absent until a Match or an
 /// admin's edit.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+#[schema(as = ShowMetadata)]
 pub struct ShowMetadataView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tmdb_id: Option<i64>,

@@ -26,6 +26,10 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "signal", "
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 unicode-normalization = "0.1"
+# The API reference (OpenAPI at /openapi.json, Scalar at /api-docs); exact versions: utoipa-axum
+# and utoipa-scalar must match utoipa and axum 0.8.
+utoipa = "=6.0.0"
+utoipa-axum = "=0.3.0"
 
 [dev-dependencies]
 http-body-util = "0.1.5"
