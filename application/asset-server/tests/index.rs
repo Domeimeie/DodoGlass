@@ -22,6 +22,7 @@ async fn the_root_is_a_page_that_links_every_endpoint() {
         "/admin/needs-review",
         "/admin/unassigned-media-files",
         "/admin/media-files?state=missing",
+        "/admin/hidden",
     ] {
         assert!(page.contains(&format!("href=\"{link}\"")), "links {link}");
     }

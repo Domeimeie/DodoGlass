@@ -21,10 +21,12 @@
 //!   hand (Locked fields), and the entries a picked Match or a refresh
 //!   applies to;
 //! - [`admin`]: what an admin changes: the Default media file, Labels,
-//!   removing Media files and deleting Hidden entries.
+//!   removing Media files and deleting Hidden entries;
+//! - [`hidden`]: which entries are Hidden, for the admin.
 
 mod admin;
 mod corrections;
+mod hidden;
 mod lookups;
 mod match_state;
 mod media_files;
@@ -46,6 +48,7 @@ use crate::ports::clock::Clock;
 
 pub use admin::{Change, Entry};
 pub use corrections::{Edited, MovieLookup, PartRefresh, ShowLookup};
+pub use hidden::{HiddenEntries, HiddenEpisode, HiddenSeason, HiddenTitle};
 pub use lookups::{EntryId, PendingLookup};
 pub use media_files::{Manifests, MediaFileState, MediaFileStatus, TrackedMediaFile};
 pub use metadata::{

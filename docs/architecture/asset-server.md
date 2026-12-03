@@ -134,6 +134,9 @@ prioritised queue for every TMDB request.
   `/admin/shows/<id>/seasons/<n>/episodes/<n>` delete a **Hidden** entry for good, with what is below
   it, its metadata and its Media files (and their output in `final`); 409 if it is not Hidden. The
   same folder uploaded again is a new entry, looked up in TMDB again.
+  `GET /admin/hidden` → `{"movies": [{"id", "name", "year"}], "shows": [...], "seasons": [{"show",
+  "show_name", "number", "name"}], "episodes": [{"show", "show_name", "season", "number", "name"}]}`:
+  every Hidden entry (those below a Hidden one too), with the ids and numbers deleting it takes.
   `GET /admin/needs-review` → `{"movies": [{"id", "name", "year", "candidates": [{"tmdb_id",
   "name", "year", "description", "poster_path"}]}], "shows": [...]}` (Shows in the same shape).
   `GET /admin/unassigned-media-files` → `[{"id", "path", "reason", "state"}]` by path, the reason
@@ -520,7 +523,8 @@ no parameters, so opening the server's address in a browser shows where to go.
 **Admin API** under `/admin/...`: list Needs review and Unassigned media files, list Missing Media
 files (`?state=missing`, the only state filter), pick a Match, edit fields (which locks them; the
 Rating cannot be edited or locked), attach an Unassigned media file, set the Default media file,
-rename a Label, remove a Media file (which hands the default over for good), refresh.
+rename a Label, remove a Media file (which hands the default over for good), list and delete Hidden
+entries, refresh.
 
 ## Changes outside the asset server
 

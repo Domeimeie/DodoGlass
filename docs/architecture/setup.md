@@ -207,6 +207,7 @@ JSON; open them in a browser or with `curl -s … | python3 -m json.tool`:
 | `/admin/needs-review` | Movies and Shows without a certain Match, with candidates |
 | `/admin/unassigned-media-files` | uploads that did not fit the layout, with the reason |
 | `/admin/media-files?state=missing` | Media files whose output vanished from `final` (or is being replaced by a re-upload) |
+| `/admin/hidden` | Hidden Movies, Shows, Seasons and Episodes (no Ready Media file), with the ids deleting them takes |
 
 The **Rating** is in `rating` (TMDB's score, 0–10), `votes` and `rating_updated_at` (when it was
 fetched) of each Movie, Show and Episode; all three are `null` until the entry has a Match. It is

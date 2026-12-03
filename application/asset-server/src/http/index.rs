@@ -41,6 +41,10 @@ const ADMIN: &[(&str, &str)] = &[
         "Ready Media files whose output is gone",
     ),
     ("/admin/media-files/{id}", "one Media file's state"),
+    (
+        "/admin/hidden",
+        "Hidden Movies, Shows, Seasons and Episodes, with the ids deleting them takes",
+    ),
 ];
 
 pub fn routes() -> Router<ApiState> {
