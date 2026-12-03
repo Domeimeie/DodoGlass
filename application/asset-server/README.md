@@ -132,14 +132,14 @@ What `TestApp` offers:
   it: "TMDB's entry changed"), `rate_episode(1396, 1, 2, tmdb::rated(8.1, 900))` (an Episode's
   Rating, as its Season's details list it), `add_image(path, bytes)`,
   `set_unreachable(true)`, `rate_limit_next(Some(duration))` (the next request answers 429 with
-  that `Retry-After`; `None`: without one), `calls()`, `searches()`, `season_calls()`, and what
+  that `Retry-After`; `None`: without one), `hold()` / `release()` (requests start but get no
+  answer until released: to hold the limiter's slots), `calls()`, `searches()`, `season_calls()`, and what
   happened in order: `asked()` (`"search_movie The Matrix"`, `"movie 603"`, `"season 1396/1"`,
   ...), `requests()` (the same with `at_ms`, when each started by the fake clock),
   `max_in_flight()`. Each fake request stays in flight for a few turns of the runtime, so that
   concurrent ones overlap.
 - **Triggers:** `reconcile()`, `drain_tmdb_queue()` (works the TMDB queue off until it is empty:
   the entries placed since, due retries, queued Ratings; nothing runs it otherwise),
-  `drain_tmdb_queue_while(future)` (the same, with e.g. an admin's request running alongside),
   `sweep_ratings()` (one rating sweep: queues every Rating older than the maximum age, oldest first;
   drain to fetch them), `restart()` (same database and buckets, so the startup reconcile runs and
   the queue is filled again from the catalogue: "the asset server was down"), `advance(duration)` to

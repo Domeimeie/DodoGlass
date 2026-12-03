@@ -15,11 +15,14 @@ use asset_server::ports::tmdb::{
     ShowSummary, Tmdb, TmdbError,
 };
 use async_trait::async_trait;
+use tokio::sync::watch;
 
 pub struct FakeTmdb {
     state: Mutex<State>,
     /// The asset server's clock: each request records when it started.
     clock: Arc<FakeClock>,
+    /// While true, requests wait after they started ([`FakeTmdb::hold`]).
+    held: watch::Sender<bool>,
 }
 
 /// A request that reached the fake: what was asked, and when (ms of the
@@ -109,7 +112,19 @@ impl FakeTmdb {
         FakeTmdb {
             state: Mutex::default(),
             clock,
+            held: watch::Sender::new(false),
         }
+    }
+
+    /// From now on, every request starts (and is recorded) but gets no
+    /// answer, staying in flight, until [`release`](Self::release).
+    pub fn hold(&self) {
+        self.held.send_replace(true);
+    }
+
+    /// Requests held get their answers, and new ones are answered again.
+    pub fn release(&self) {
+        self.held.send_replace(false);
     }
 
     /// Adds a Movie, or replaces the one with the same TMDB id (TMDB's
@@ -210,6 +225,7 @@ impl FakeTmdb {
             state.max_in_flight = state.max_in_flight.max(state.in_flight);
         }
         let in_flight = InFlight(self);
+        let _ = self.held.subscribe().wait_for(|held| !held).await;
         for _ in 0..50 {
             tokio::task::yield_now().await;
         }

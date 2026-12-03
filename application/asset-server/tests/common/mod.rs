@@ -335,14 +335,6 @@ impl TestApp {
         self.app.drain_tmdb_queue().await.expect("TMDB queue");
     }
 
-    /// Works off the TMDB queue and, at the same time, runs `alongside`
-    /// (e.g. an admin's HTTP request); returns what `alongside` returned
-    /// once both are done.
-    pub async fn drain_tmdb_queue_while<T>(&self, alongside: impl Future<Output = T>) -> T {
-        let ((), answer) = tokio::join!(self.drain_tmdb_queue(), alongside);
-        answer
-    }
-
     /// Starts the TMDB queue's background worker, as `serve` does: from now
     /// on it works off whatever is queued, without
     /// [`drain_tmdb_queue`](Self::drain_tmdb_queue). Wait for it with

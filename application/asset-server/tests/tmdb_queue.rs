@@ -281,34 +281,51 @@ async fn a_rating_rate_limited_is_fetched_after_the_pause() {
     assert_eq!(app.get_json("/movies").await[0]["rating"], json!(9.0));
 }
 
-#[tokio::test]
-async fn an_admin_refresh_answers_within_its_request_ahead_of_queued_jobs() {
+#[tokio::test(start_paused = true)]
+async fn an_admin_refresh_is_served_before_every_queued_request() {
     let app = one_at_a_time().await;
-    stale_library(&app, 10).await;
-    app.sweep_ratings().await;
-    let last = app.get_json("/movies").await[1]["id"].clone(); // "Film 10"
+    add_movies(&app);
+    app.finish_transcode(HEAT).await;
+    app.drain_tmdb_queue().await;
+    let heat = app.get_json("/movies").await[0]["id"].clone();
     app.tmdb.add_movie(MovieDetails {
         rating: rated(9.5, 500),
-        ..movie(10, "Film 10", 2000)
+        ..movie(949, "Heat", 1995)
     });
     let before = app.tmdb.requests().len();
+    // Two lookups queued; the first one's search holds the only slot.
+    app.finish_transcode(MATRIX).await;
+    app.finish_transcode(ALIEN).await;
+    app.tmdb.hold();
+    app.spawn_tmdb_worker();
+    app.until_idle().await;
 
-    let (status, body) = app
-        .drain_tmdb_queue_while(app.send_json(
-            "POST",
-            &format!("/admin/movies/{last}/refresh"),
-            json!({}),
-        ))
-        .await;
+    // The admin waits for the slot, behind the search; then TMDB answers.
+    let uri = format!("/admin/movies/{heat}/refresh");
+    let refresh = app.send_json("POST", &uri, json!({}));
+    let release = async {
+        app.until_idle().await;
+        app.tmdb.release();
+    };
+    let ((status, body), ()) = tokio::join!(refresh, release);
+    app.until_idle().await;
 
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-    let asked = asked_since(&app, before);
-    // The admin's request goes before all but at most the one job already
-    // in flight; that Movie's queued Rating is then not fetched again.
-    let admin = asked.iter().position(|a| a == "movie 10").unwrap();
-    assert!(admin <= 1, "{asked:?}");
-    assert_eq!(asked.len(), 10, "{asked:?}");
-    assert_eq!(app.get_json("/movies").await[1]["rating"], json!(9.5));
+    // The Matrix's lookup wanted the slot again at once, for its details:
+    // the admin's request went first all the same.
+    assert_eq!(
+        asked_since(&app, before),
+        [
+            "search_movie The Matrix",
+            "movie 949",
+            "movie 603",
+            "search_movie Alien",
+            "movie 348",
+        ]
+    );
+    let movies = app.get_json("/movies").await;
+    assert_eq!(movies[1]["name"], json!("Heat"));
+    assert_eq!(movies[1]["rating"], json!(9.5));
 }
 
 #[tokio::test]
