@@ -93,9 +93,9 @@ ffmpeg's HLS and DASH muxers write their files over HTTP with `-method PUT`. S3 
 request to be signed, which ffmpeg cannot do, so the transcoder runs a small HTTP endpoint on
 `127.0.0.1` (`upload.rs`): ffmpeg PUTs each segment there, and the transcoder stores it in `final`.
 
-- **Bounded memory.** One segment is held while it is uploaded: 4 s of video, a few MB. The reply to
-  ffmpeg is only sent once the segment is stored, so ffmpeg cannot run ahead of the uploads and
-  memory cannot pile up, however long the video is.
+- **Bounded memory.** One segment is held while it is uploaded: 4 s of video, a few MB, however long
+  the video is. ffmpeg does not wait for the reply, so segments only pile up if the bucket is slower
+  than ffmpeg produces them.
 - **No disk.** There are no temporary files to write, wait for, upload and delete.
 - **Available earlier.** Segments are in the bucket seconds after ffmpeg produced them, not after
   the whole transcode.

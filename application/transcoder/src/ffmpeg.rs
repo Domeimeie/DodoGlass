@@ -319,10 +319,13 @@ fn dash_job(index: usize, video: &Video, cfg: &Config, src: &SourceInfo) -> Job 
     }
 }
 
-/// For HTTP output: upload every file with PUT, over one kept-alive connection.
+/// For HTTP output: upload every file with PUT, each on its own connection.
+/// Not `-http_persistent 1`: ffmpeg then sends files back to back without
+/// reading the answers and closes the connection at the end, which loses the
+/// last files (issue #17, see `upload.rs`).
 fn http_output_args(dir: &OutDir) -> Vec<String> {
     if dir.is_http() {
-        ["-method", "PUT", "-http_persistent", "1"]
+        ["-method", "PUT", "-http_persistent", "0"]
             .map(String::from)
             .to_vec()
     } else {
@@ -427,6 +430,8 @@ mod tests {
             let args = job.args.join(" ");
             assert!(args.contains("-reconnect 1"), "{args}");
             assert!(args.contains("-method PUT"), "{args}");
+            // One file per connection: see issue #17 and `upload.rs`.
+            assert!(args.contains("-http_persistent 0"), "{args}");
             assert!(job.args.contains(&"If-Match: \"abc-2\"\r\n".to_string()));
             assert!(!job.command_line().contains("X-Amz-Signature"));
         }

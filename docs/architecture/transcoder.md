@@ -379,6 +379,12 @@ to that bucket instead of `--out`. How this avoids the disk entirely is explaine
   small endpoint of the service on `127.0.0.1` (`upload.rs`), which stores each file in the bucket,
   signed, before answering ffmpeg. A random token in the path keeps other local programs out.
   Upload errors are counted per job; a job with a failed upload fails, even if ffmpeg did not stop.
+- **One connection per file** (`-http_persistent 0`). ffmpeg never waits for the answer to a PUT:
+  on a kept-alive connection it sends the next file right away and closes the connection at the
+  end, which loses the last files on each connection (DASH: the last segment of every stream and the
+  final manifest; HLS: the playlists), silently or as `error reading a body from connection`. With
+  one file per connection the body is complete before ffmpeg closes, and the endpoint
+  (`half_close`) finishes storing the file after ffmpeg has hung up.
 - **Old output** in the bucket (`<id>/hls/`, `<id>/dash/`) is deleted before each format starts, as
   the runner does for folders on disk.
 - **Object keys are used unchanged**, including spaces, brackets and other special characters
