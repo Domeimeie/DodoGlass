@@ -1,10 +1,10 @@
 # Infrastructure
 
-The transcoder needs two services next to it: **object storage** for the videos and an **MQTT
-broker** that tells it about new ones. For development both run in Docker on the developer's machine;
-the transcoder itself runs natively (`cargo run`) so code changes can be tried in seconds.
+The services need two things next to them: **object storage** for the videos and an **MQTT
+broker** that passes the messages between them. For development both run in Docker; the transcoder
+and the asset server run natively, so code changes can be tried in seconds.
 
-Setting it up on a new machine: see [Setup](setup.md). Files: `infra/` in the repository.
+Setting it up: [Setup](setup.md). Files: `infra/`.
 
 ## Components
 
@@ -12,20 +12,17 @@ Setting it up on a new machine: see [Setup](setup.md). Files: `infra/` in the re
 |---|---|---|---|
 | Object storage | [RustFS](https://github.com/rustfs/rustfs) 1.0.4 | Stores the videos in buckets; S3-compatible API. Plays the **Media storage** of the [system architecture](architecture.md) | `9000` S3 API, `9001` web console |
 | MQTT broker | [Eclipse Mosquitto](https://mosquitto.org) 2.1.2 | Passes messages from publishers to subscribers by topic | `1883` |
-| Setup job | AWS CLI 2.39.5 | Runs once on start: creates the buckets and the event rules, then exits. Also used by `go-task infra:upload` / `infra:ls` | – |
-| Transcoder | ours, native | Subscribes to new-video events, transcodes, writes the result back | – |
+| Setup job | AWS CLI 2.39.5 | Runs once on start ([`init.sh`](#setup-as-code-infrainitsh)), then exits. Also used by `go-task infra:upload` / `infra:ls` | – |
 
 ### Terms
 
-- **MQTT** is a protocol for publish/subscribe messaging. **Mosquitto** is one *broker* that
-  implements it, as nginx is one server that implements HTTP. Every client (RustFS, `mosquitto_sub`,
-  the transcoder) only speaks MQTT and would work with any other broker.
-- **Object storage** is not a database. It stores whole files ("objects") under a key such as
-  `movie.mkv`, grouped into **buckets**, and serves them over HTTP. Objects are not edited in place,
-  but parts of one can be read with HTTP range requests. The S3 API, originally from Amazon, is the
-  common standard; RustFS implements it, so any S3 client and library works with it.
-- **Bucket notifications** are messages the storage sends when something happens in a bucket, e.g. an
-  object was created. RustFS can send them directly to an MQTT broker, so no bridge program is needed.
+- **MQTT** is a publish/subscribe protocol; **Mosquitto** is one *broker* for it, as nginx is one
+  HTTP server. The clients only speak MQTT and would work with any broker.
+- **Object storage** keeps whole files ("objects") under a key, grouped into **buckets**, served
+  over HTTP. Objects are not edited in place, but parts can be read with range requests. RustFS
+  implements Amazon's S3 API, so any S3 client works with it.
+- **Bucket notifications** are messages the storage sends when something happens in a bucket.
+  RustFS sends them straight to the MQTT broker, with no bridge program.
 
 ## Data flow
 
@@ -45,6 +42,8 @@ flowchart LR
     T -->|"HLS + DASH"| Final
 ```
 
+Every topic the system uses:
+
 | Topic | From | To |
 |---|---|---|
 | `dodoglass/ingest` | RustFS: a complete upload of `.mp4`, `.mov`, `.mkv` to `ingest` | transcoders (`$share/transcoders`), asset server (`$share/assets`) |
@@ -53,17 +52,9 @@ flowchart LR
 | `dodoglass/workers/<worker>` | transcoder: registration (retained); empty from its last will | asset server |
 | `dodoglass/status` | transcoder: progress, best-effort | anyone watching |
 
-1. A video is uploaded to `ingest`; when the upload is **complete**, RustFS publishes an event on
-   `dodoglass/ingest`.
-2. One transcoder takes it, reads the video from `ingest` and writes HLS and DASH to `final`; the
-   [asset server](asset-server.md) opens a Transcode job for it.
-3. The transcoder reports `accepted` and `completed` on `dodoglass/jobs`; the asset server places
-   the Media file as Ready and stores images in `assets`. When a transcoder dies, the asset server
-   restarts its jobs on `dodoglass/transcode` (ADR 0008).
-
-`final` has no event rule: the catalogue learns of output from `completed`, so output never
-triggers anything. How the transcoder works without storing the video on its own disk:
-[Transcoder](transcoder.md#inputs-and-outputs-in-buckets) and [Efficiency](efficiency.md).
+The event comes only once an upload is **complete**. `final` has no event rule: the catalogue
+learns of output from `completed`. The whole sequence: [Asset server](asset-server.md#how-a-media-file-gets-in).
+The bucket `assets` holds the asset server's images.
 
 ## Networking
 
@@ -77,12 +68,11 @@ triggers anything. How the transcoder works without storing the video on its own
  │     :9000 :9001                            :1883     │
  └───────▲────────────────────────────────────▲─────────┘
          │ localhost:9000                     │ localhost:1883
-         └──────────── transcoder (cargo run) ┘
+         └──── transcoder, asset server ──────┘
 ```
 
-Inside a container, `localhost` is the container itself. The containers therefore reach each other by
-service name (`mosquitto`, `rustfs`) on the Compose network, and the ports are published to the host
-so the native transcoder can use `localhost`.
+Inside a container, `localhost` is the container itself, so containers reach each other by service
+name (`mosquitto`, `rustfs`); the ports are published to the host for the native services.
 
 ## Configuration
 
@@ -116,10 +106,12 @@ One MQTT target, `primary`, for `dodoglass/ingest`.
 | `RUSTFS_NOTIFY_MQTT_TOPIC_PRIMARY` | `dodoglass/ingest` | Topic the events are published to |
 | `RUSTFS_NOTIFY_MQTT_QOS_PRIMARY` | `1` | *At least once*: the broker acknowledges each message. With QoS 0 an event can be lost silently |
 
-A target's ID, needed by an event rule, is its ARN: `arn:rustfs:sqs:us-east-1:primary:mqtt` (format `arn:rustfs:sqs:<region>:<target name>:<type>`).
-Changing these variables recreates the `rustfs` container on the next `go-task infra:up`; the
-bucket contents stay in the volume. The RustFS docs only name two of the MQTT
-variables; the full list is in the RustFS source, `crates/config/src/notify/mqtt.rs`.
+- An event rule names a target by its ARN, `arn:rustfs:sqs:<region>:<target name>:<type>`:
+  `arn:rustfs:sqs:us-east-1:primary:mqtt`.
+- Changing these variables recreates the `rustfs` container on the next `go-task infra:up`; bucket
+  contents stay in the volume.
+- The RustFS docs name only two of them; the full list is in the RustFS source,
+  `crates/config/src/notify/mqtt.rs`.
 
 ### Event rule: `infra/ingest-notification.json`
 
@@ -135,14 +127,12 @@ filter:
 }
 ```
 
-Suffix matching is **case-sensitive**: `MOVIE.MKV` does not trigger an event. The transcoder should
-check the file type itself as well.
+Suffix matching is **case-sensitive**: `MOVIE.MKV` triggers no event.
 
 ### Setup as code: `infra/init.sh`
 
-The buckets and the event rules live inside RustFS's data volume, not in git. Clicking them together
-in the web console works once, but cannot be reviewed or repeated on another machine. `init.sh` does
-it on every `docker compose up` instead:
+Buckets and event rules live in RustFS's volume, not in git; clicked together in the web console
+they could not be reviewed or repeated. `init.sh` sets them on every `docker compose up`:
 
 1. wait until RustFS answers,
 2. create `ingest`, `final` and `assets` unless they exist,
@@ -152,8 +142,7 @@ it on every `docker compose up` instead:
    Each call *replaces* the bucket's whole notification config, so the file is the single source
    of truth.
 
-It is **idempotent**: running it again changes nothing. Tested on an existing setup and on an empty
-RustFS volume.
+It is **idempotent**: running it again changes nothing.
 
 ## The event message
 
@@ -188,8 +177,6 @@ What RustFS publishes for an upload of `sample.mp4` through the web console (sho
 RustFS wraps the **standard S3 event format** (`Records[].data`, the same as Amazon S3 and MinIO)
 in an envelope of its own (`EventName`, `Key`, `object_name`, `bucket_name`).
 
-Findings:
-
 | Observation | Consequence for the transcoder |
 |---|---|
 | `data.s3.bucket.name` + `data.s3.object.key` identify the video | Read those from the standard part, not the RustFS envelope, so the code also works with other S3 storage |
@@ -202,10 +189,6 @@ Findings:
 
 ## Open points
 
-- **One task, one worker** (solved). MQTT delivers a message to *every* subscriber of a topic, so two
-  transcoders would both transcode the same video. The transcoder subscribes to the shared
-  subscription `$share/transcoders/dodoglass/ingest` instead: the broker gives each message to only
-  one member of the group.
 - **Credentials.** `rustfsadmin`/`rustfsadmin` are RustFS's public defaults, and Mosquitto allows
   anonymous clients. Fine on a developer machine; a real deployment would use secrets from the
   environment and a broker with login and TLS.
