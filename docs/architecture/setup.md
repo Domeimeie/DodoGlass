@@ -82,7 +82,7 @@ bucket assets: created
 folder ingest/movies/: created
 folder ingest/shows/: created
 event rule on ingest: set (.mp4 .mov .mkv -> MQTT topic dodoglass/ingest)
-event rule on final: set (source.json -> MQTT topic dodoglass/final)
+event rule on final: none
 init-1 exited with code 0
 ```
 
@@ -124,20 +124,20 @@ go-task transcoder:serve-s3 -- -t 2
 
 It connects to Mosquitto and RustFS (`localhost`, development credentials from `Taskfile.yml`),
 registers and waits. Upload a video to `ingest`: the log shows `task accepted`, progress, `uploaded`,
-`job done` for HLS and DASH and `task completed`; the first terminal shows the status messages on
-`dodoglass/status`, and, once the output is complete, one message on `dodoglass/final` for its
-`source.json` (the asset server's cue, step 7). The result:
+`job done` for HLS and DASH and `task completed`; the first terminal shows `accepted` and
+`completed` on `dodoglass/jobs` (the asset server's cue, step 7) and the progress on
+`dodoglass/status`. The result:
 
 ```bash
-go-task infra:ls -- final        # sample-de8f39c7/hls/…, …/dash/…, …/source.json
+go-task infra:ls -- final        # sample-de8f39c7/hls/…, …/dash/…
 ```
 
 The output folder is the **task id**: the file name plus a short hash of the full upload path, so two
 uploads never share a folder (see [Transcoder](transcoder.md)).
 
 After the task, `sample.mp4` is gone from `ingest`: a transcoded input is consumed (`--keep-input`
-keeps it). Upload the same file again: `skipped`, and it is removed as well. Ctrl+C stops the
-transcoder (running tasks finish first).
+keeps it). Uploading the same file again transcodes it again. Ctrl+C stops the transcoder (running
+tasks finish first).
 `RUST_LOG=info,transcoder::upload=debug` also logs every uploaded file.
 
 ## 6. Get a TMDB key (optional)
@@ -208,6 +208,8 @@ JSON; open them in a browser or with `curl -s … | python3 -m json.tool`:
 | `/admin/unassigned-media-files` | uploads that did not fit the layout, with the reason |
 | `/admin/media-files?state=missing` | Media files whose output vanished from `final` (or is being replaced by a re-upload) |
 | `/admin/hidden` | Hidden Movies, Shows, Seasons and Episodes (no Ready Media file), with the ids deleting them takes |
+| `/admin/jobs`, `/admin/jobs?state=queued,running` | Transcode jobs: every upload, its state, worker, attempt and last error |
+| `/admin/jobs?state=failed` | uploads whose three attempts failed; `curl -X POST …/admin/jobs/<id>/restart` tries again |
 
 The **Rating** is in `rating` (TMDB's score, 0–10), `votes` and `rating_updated_at` (when it was
 fetched) of each Movie, Show and Episode; all three are `null` until the entry has a Match. It is
@@ -220,11 +222,9 @@ placed, before retries and Ratings, at most 4 requests at a time and 20 per seco
 `ASSETS_TMDB_INTERVAL` is gone: the variable is ignored and `--tmdb-interval` refused, so drop it
 from a `.env` that still sets it.
 
-A video shows up as soon as its transcode is complete: the transcoder writes `source.json` last,
-RustFS announces it on `dodoglass/final`, and the asset server places it at once (if that message is
-lost, the next reconcile finds it, every 300 s). Uploads still transcoding or whose transcode failed
-are not in the catalogue: watch `dodoglass/status`, or `go-task infra:ls -- ingest` (a failed one
-keeps its input there). Correcting matches, editing fields and attaching files: see the
+A video shows up as soon as its transcode is complete (`completed` on `dodoglass/jobs`). Until then
+it is a **Transcode job** in `/admin/jobs`: Queued, Running on a transcoder, or Failed after three
+attempts. A transcoder that dies (`kill -9`) has its jobs restarted on another one. Correcting matches, editing fields and attaching files: see the
 asset server's `README.md` and [Asset server](asset-server.md). The database is a plain SQLite file;
 `go-task asset-server:clean` deletes it and the build, for a fresh catalogue.
 
@@ -258,7 +258,9 @@ All from the repository root:
 | Mosquitto: `Error opening config file` / permission denied | SELinux; the `:Z` on the volume in `compose.yml` must be there |
 | `init` ends with `RustFS did not answer within 60 s` | RustFS failed to start: `go-task infra:logs` and look for errors |
 | Upload works, but no MQTT message | Check the file ends in lowercase `.mp4`, `.mov` or `.mkv` (case-sensitive). Check the RustFS log for `mqtt` errors. Run `go-task infra:up` again to reset the rules |
-| Transcode completes, but nothing on `dodoglass/final` | `go-task infra:up` from this version, so RustFS has the `final` target and `final` its rule (`init` prints `event rule on final: set`). The asset server still places the video at its next reconcile |
+| A job stays Queued | No transcoder is running, or the transcoder could not get `accepted` confirmed (its log: `accepted not confirmed`); the upload is handed out again once its MQTT session ends. `POST /admin/jobs/<id>/restart` publishes it again |
+| A job is Failed | `last_error` says why (e.g. `no progress from ffmpeg for 300 s`, `--stall-timeout`); fix it, then `POST /admin/jobs/<id>/restart` |
+| A job is Closed | Its upload was gone from `ingest` (or replaced) when it was to be restarted; upload it again |
 | ffmpeg: `Unknown encoder 'libx264'` | `ffmpeg-free` is installed instead of RPM Fusion's ffmpeg, see step 1 |
 | `cargo fmt` / `cargo clippy`: `no such command` | `sudo dnf install rustfmt clippy` |
 | Transcoder: `cannot connect to the MQTT broker` / `cannot access bucket final` | Infrastructure not running: `go-task infra:up` |
@@ -268,5 +270,5 @@ All from the repository root:
 | `http://127.0.0.1:8090` does not answer | The asset server is not running: `go-task dev` (or `go-task asset-server:serve`) |
 | A Movie or Show has no description or poster | No `ASSETS_TMDB_API_KEY` (see step 6), or it is in `/admin/needs-review`: name or year differ from TMDB's |
 | `rating` is `null` | No Match yet (as above), or nobody has voted on TMDB yet |
-| A video does not appear at all | Its transcode is not complete yet or failed (transcoder log, `dodoglass/status`; a failed input stays in `ingest`), or its path did not fit: `/admin/unassigned-media-files` |
-| A video disappeared after uploading it again | It is being transcoded again: the old output's marker is deleted first, so it is Missing until the new one is done. Its Label stays; another Ready version is shown as default meanwhile |
+| A video does not appear at all | Its job is not Done: `/admin/jobs`. Or its path did not fit: `/admin/unassigned-media-files` |
+| A video disappeared after uploading it again | It is being transcoded again: its old output is removed first, so a reconcile may find it Missing until `completed`. Its Label stays; another Ready version is shown as default meanwhile |

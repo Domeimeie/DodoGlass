@@ -42,9 +42,10 @@ flowchart TB
     API -->|play| PlaybackService
     UserService --> UserDB
     Ingest -.->|upload events| Broker
-    Final -.->|output marker events| Broker
-    Broker -->|tasks| Transcoder
-    Broker -->|finished outputs| AssetServer
+    Broker -->|tasks, restarts| Transcoder
+    Broker -->|uploads, job events| AssetServer
+    Transcoder -.->|job events| Broker
+    AssetServer -.->|restarts| Broker
     Transcoder -->|read| Ingest
     Transcoder -->|HLS + DASH| Final
     Transcoder -.->|status| Broker
@@ -66,7 +67,8 @@ flowchart TB
 Green parts are built; the rest is planned. The **Asset server** combines the planned Library and
 Metadata services (see [Asset server](asset-server.md)).
 
-**Media storage** is S3-compatible object storage (RustFS); new uploads reach the Transcoder, and
-finished outputs (their `source.json` in `final`) the Asset server, as events over an MQTT broker
-(Mosquitto). See [Infrastructure](infrastructure.md), and
+**Media storage** is S3-compatible object storage (RustFS); new uploads reach the Transcoder and
+the Asset server as events over an MQTT broker (Mosquitto). The Asset server tracks each upload as
+a Transcode job from the Transcoder's job events and restarts the jobs of transcoders that died
+(ADR 0008). See [Infrastructure](infrastructure.md), and
 [Setup](setup.md) for a development environment.

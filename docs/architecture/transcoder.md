@@ -9,8 +9,8 @@ It runs in three modes:
 
 - **Interactive** (TUI): `transcoder samples/`, with a full-screen progress view.
 - **Headless**: the same, with plain text output for scripts.
-- **Service**: `transcoder --service`, an unattended worker that takes tasks from PubSub and
-  publishes status. This is how it runs on the platform, later as a Docker container. With
+- **Service**: `transcoder --service`, an unattended, stateless worker that takes tasks from
+  PubSub and publishes job events and status. This is how it runs on the platform, later as a Docker container. With
   `--pubsub mqtt` and `--output-bucket` it reacts to uploads in the `ingest` bucket and writes the
   result to the `final` bucket, without ever storing the video on its own disk (see
   [Efficiency](efficiency.md)).
@@ -70,10 +70,11 @@ flowchart TB
 | `runner.rs` | Runs ffmpeg jobs on tokio and reports progress as events; `run_all` for a batch, `run_job` for one job |
 | `tui.rs` | Full-screen interface (ratatui): overall progress, one row per video, ladder, speed graph, log |
 | `headless.rs` | Plain text progress for scripts and CI |
-| `service.rs` | Service mode: registers on PubSub, takes tasks, runs them, publishes status, shuts down gracefully |
-| `pubsub/mod.rs` | The `PubSub` and `Publisher` traits, the message types (`Task`, `Input`, `StatusMessage`, `WorkerInfo`) and `Ack` (acknowledge a message when its task is dropped) |
+| `service.rs` | Service mode: registers on PubSub, takes tasks, publishes `accepted`/`completed`/`failed` and waits for their confirmation, runs ffmpeg under the hang watchdog, publishes status, shuts down gracefully; the `ObjectStorage` trait it reaches S3 through |
+| `pubsub/mod.rs` | The `PubSub` and `Publisher` traits, the message types (`Task`, `Input`, `JobMessage`, `StatusMessage`, `WorkerInfo`) and `Ack` (acknowledge a message when its task is dropped, or never once disarmed) |
 | `pubsub/mock.rs` | A file-based PubSub for development |
-| `pubsub/mqtt.rs` | PubSub over MQTT 5: shared subscription to the bucket events, status and worker registration as topics |
+| `pubsub/mqtt.rs` | PubSub over MQTT 5: shared subscription to the uploads and the restarts, status and worker registration as topics |
+| `pubsub/confirmed.rs` | Job events with the broker's confirmation, on a connection of their own |
 | `pubsub/s3_event.rs` | Turns an S3 bucket notification (as RustFS sends it) into bucket + key + eTag |
 | `storage.rs` | S3 access (`object_store`): presigned read URLs, uploads, deleting old output |
 | `upload.rs` | HTTP endpoint on 127.0.0.1 that ffmpeg PUTs its output to; each file is passed on to the bucket |
@@ -165,34 +166,28 @@ good value for a given machine.
 ## Service mode
 
 `transcoder --service` turns the program into an unattended worker. It has no TUI and no input
-argument: tasks arrive over PubSub, status goes back over PubSub, and logs go to stdout.
+argument: tasks arrive over PubSub, job events and status go back over PubSub, and logs go to
+stdout. It keeps no state: the asset server tracks the jobs and restarts them (ADR 0008).
 
 ```mermaid
 sequenceDiagram
-    participant Pub as Publisher<br/>(publish_task.py, or RustFS<br/>on upload)
-    participant Bus as PubSub<br/>(mock: files, or MQTT)
-    participant Svc as Service<br/>(service.rs)
-    participant Run as runner.rs + ffmpeg
-
-    Svc->>Bus: register worker (workers/<id>.json)
-    Pub->>Bus: task {"id", "input", "formats"} → transcode.tasks
+    participant Bus as PubSub
+    participant Svc as service.rs
+    participant Run as ffmpeg
+    Svc->>Bus: register worker
     loop while running
-        Svc->>Svc: wait for a free slot (-t slots)
-        Svc->>Bus: take next task (claim = atomic rename)
-        Bus-->>Svc: task
-        Svc-)Bus: accepted → transcode.status
-        Svc->>Svc: probe input (ffprobe)
-        loop for each format
-            Svc-)Bus: job_started
+        Bus-->>Svc: task (when a slot is free)
+        Svc->>Bus: accepted (jobs)
+        Bus-->>Svc: confirmed
+        loop each format
             Svc->>Run: run_job
-            Run-->>Svc: progress, log lines
-            Svc-)Bus: progress (25 / 50 / 75 %)
-            Run-->>Svc: done / failed / cancelled
-            Svc-)Bus: job_done (manifest) or job_failed (error)
+            Run-->>Svc: progress
+            Svc-)Bus: status (best-effort)
         end
-        Svc-)Bus: completed or failed
+        Svc->>Bus: completed or failed (jobs)
+        Bus-->>Svc: confirmed
+        Note over Svc: delete input,<br/>acknowledge task
     end
-    Note over Svc: SIGTERM / Ctrl+C: stop taking tasks, finish running ones.<br/>A second signal cancels them.
     Svc->>Bus: unregister worker
 ```
 
@@ -201,7 +196,9 @@ sequenceDiagram
 | Channel (mock) | Topic (MQTT) | Direction | Content |
 |---|---|---|---|
 | `transcode.tasks` | `$share/transcoders/dodoglass/ingest` | storage / platform → worker | one task per message; each task goes to exactly one worker |
-| `transcode.status` | `dodoglass/status` | worker → platform | status messages for every task |
+| `transcode.tasks` | `$share/transcoders/dodoglass/transcode` | asset server → worker | restarts `{bucket, key, etag}`, handled like uploads |
+| `transcode.jobs.jsonl` | `dodoglass/jobs` | worker → asset server | job events, each confirmed by the broker (see [Jobs and restarts](#jobs-and-restarts)) |
+| `transcode.status` | `dodoglass/status` | worker → platform | status messages for every task, best-effort |
 | `workers/<id>.json` | `dodoglass/workers/<id>` (retained) | worker → platform | registration; removed on exit (MQTT: by the broker's last will on a crash) |
 
 A **task** (JSON, mock):
@@ -220,6 +217,40 @@ A **task** (JSON, mock):
 Over MQTT the task is not sent in this form: it is made from the **S3 event** RustFS publishes when
 an upload completes (see [Infrastructure](infrastructure.md#the-event-message)). The id comes from
 the key, see [Task ids](#task-ids).
+
+### Jobs and restarts
+
+**No message, no work** (ADR 0008). The order of one task:
+
+| Step | Without the broker's confirmation |
+|---|---|
+| 1. publish `accepted` on `dodoglass/jobs` | not started; the upload message stays unacknowledged |
+| 2. transcode every format | |
+| 3. publish `completed` (or `failed`) | the input stays, the upload message stays unacknowledged |
+| 4. delete the input, acknowledge the upload message | |
+
+```json
+{"event": "accepted", "task": "sample-de8f39c7", "worker": "host-42",
+ "input": {"bucket": "ingest", "key": "sample.mp4", "etag": "…"}, "time_ms": 1793128170038}
+{"event": "completed", …, "manifests": {"hls": "sample-de8f39c7/hls/master.m3u8", "dash": "…"}}
+{"event": "failed", …, "error": "no progress from ffmpeg for 300 s"}
+```
+
+- **Confirmation:** job events use a second MQTT connection (`<worker>-jobs`) on which they are the
+  only QoS 1 messages, one at a time: the PUBACK that follows is theirs (rumqttc does not say which
+  publish a PUBACK answers). No confirmation within 10 s, or a lost connection, and that connection
+  is replaced before the next event. The mock appends to `transcode.jobs.jsonl`. The schema
+  (`JobMessage`) is in `dodoglass-ids`, shared with the asset server.
+- **Hang watchdog:** ffmpeg reports its position about twice a second. If it does not move for
+  `--stall-timeout` seconds (default 300), ffmpeg is killed and the task ends with `failed`. So does
+  any other failure (unreadable input, failed upload).
+- **Restarts:** the asset server publishes `{bucket, key, etag}` on `dodoglass/transcode` when a
+  job's worker died or its attempt failed. The transcoders subscribe to it in the same group as the
+  uploads, so each restart goes to one of them, and handle it exactly like an upload.
+- **The worker id** is the same in `accepted` and in the registration topic
+  `dodoglass/workers/<worker>`, whose last will tells the asset server the worker is gone.
+- A task cancelled by a second shutdown signal publishes nothing on `dodoglass/jobs`: the worker
+  unregisters, and the asset server restarts its jobs.
 
 ### Task ids
 
@@ -248,7 +279,7 @@ the same id, and therefore the same `final/<id>/` folder, from a key.
 - **NFC:** the key is normalised before hashing, so an `é` typed as one character (NFC) or as `e` plus
   an accent (NFD, as macOS file names often are) gives the same id.
 - The same key always gives the same id, so re-uploading to the same path still lands in the same
-  folder and follows the [duplicate rules](#duplicates-and-replacing).
+  folder and replaces the earlier output ([Duplicates and replacing](#duplicates-and-replacing)).
 
 **Changing the id format moves every output.** When it changed to this format, the existing
 outputs were not migrated: delete everything in the `final` bucket by hand (for example with
@@ -270,7 +301,6 @@ A **status message** (one per event):
 | `job_done` | a format finished | `format`, `manifest` |
 | `job_failed` | a format failed | `format`, `error` |
 | `completed` | every format of the task succeeded | |
-| `skipped` | the same version of this video was already transcoded (see [Duplicates](#duplicates-and-replacing)) | |
 | `failed` | the task did not complete (unreadable input, failed or cancelled job) | `error`, maybe `format` |
 
 ### Slots and scheduling
@@ -296,6 +326,7 @@ mock-pubsub/
 │   ├── claimed/              ← tasks a worker took: <name>.json.<worker>
 │   └── rejected/             ← messages that were not valid tasks
 ├── transcode.status.jsonl    ← status messages, one JSON object per line
+├── transcode.jobs.jsonl      ← job events (accepted, completed, failed), one per line
 └── workers/<worker>.json     ← registered workers
 ```
 
@@ -313,12 +344,13 @@ two traits; `service.rs` did not change for it.
 
 ```mermaid
 flowchart LR
-    Broker{{Mosquitto}} -->|"$share/transcoders/<br/>dodoglass/ingest"| Loop
+    Broker{{Mosquitto}} -->|"uploads,<br/>restarts"| Loop
     subgraph Worker["MqttPubSub"]
         Loop["background task:<br/>eventloop.poll() forever"] -->|"S3 event → Task(s)"| Chan[[channel]]
     end
     Chan -->|next_task| Service[service.rs]
     Service -->|"status (try_publish)"| Broker
+    Service -->|"job events (confirmed)"| Broker
     Service -.->|"task dropped → PUBACK"| Broker
 ```
 
@@ -328,9 +360,11 @@ flowchart LR
 - **Shared subscription** `$share/<group>/<topic>`: the broker gives each event to one worker of the
   group, so several transcoders split the work instead of all doing the same video.
 - **Acknowledge when done.** `manual_acks`, and every task carries an `Ack` handle; when the last copy
-  of the task is dropped (done, failed, skipped, early return) the message is acknowledged, exactly
+  of the task is dropped (done, failed, early return) the message is acknowledged, exactly
   once. One S3 message can hold several records; it is acknowledged when all of its tasks are done.
   Messages that are not valid tasks are acknowledged right away (redelivering them would not help).
+  A task whose job event was not confirmed *disarms* its handle: its message is never acknowledged,
+  so the broker hands it out again once this session ends.
 - **Reconnects:** on a new connection the worker subscribes again and republishes its registration.
   Packet ids start over with every connection, so an acknowledgement for a message from an earlier
   connection is *not* sent: it could hit a different message.
@@ -349,10 +383,9 @@ the task, reconnect handling compiled but not provoked. **Not tested yet:**
   has slots. *Which* member gets an event is the broker's choice: Mosquitto picks members in turn, so
   an event may wait for a busy worker while another one is idle. Start two `serve-s3` in two
   terminals and upload several videos to see it.
-- **A worker that crashes mid-task.** Its message was never acknowledged. Whether the broker hands
-  it to another member, or keeps it for a client with that id that never comes back (the id contains
-  the process id), depends on the broker and the session settings; with `clean_start` the session
-  ends with the connection.
+- **A worker that crashes mid-task.** Its message is never acknowledged; with `clean_start` the
+  session ends with the connection. The asset server restarts the job through `dodoglass/transcode`
+  when the last will arrives ([Jobs and restarts](#jobs-and-restarts)).
 
 ### Known issue
 
@@ -403,29 +436,19 @@ replaced. `sample.mkv` is a different video with its own folder.
 
 | Upload | Result |
 |---|---|
-| a name not seen before | transcoded |
-| the same name, **same content** (same eTag) | `skipped`: no work at all |
+| any upload, also the same content again | transcoded |
 | the same name, different content | transcoded, the old result replaced |
-| the same name while it is being transcoded | waits for the running task, then one of the above |
+| the same name while it is being transcoded | waits for the running task, then transcoded |
 
-- After a task completed, `final/<id>/source.json` records the input (`{"bucket", "key"}`), its
-  **eTag** and the formats. An event for the same bucket and key with the same eTag and formats is
-  skipped; keys are compared in NFC, so the NFC and NFD spellings of a path (one id) count as the
-  same name. A marker in the old format (input as a `s3://…` string) is unreadable, so that video is
-  transcoded again. The marker is deleted before a replacement
-  starts, so a half-replaced output is never taken for complete.
 - **At most one task per id at a time:** a second one waits (keeping its slot) instead of running in
   parallel and deleting the other's files.
-- **eTag caveat:** for multipart uploads the eTag depends on the part size (`…-2` = two parts). The
-  same file uploaded with a different tool (browser: 2 parts, AWS CLI: 8 MB parts) gets a different
-  eTag and is transcoded again. This errs on the safe side: different content never has the same eTag.
-- **The input is consumed.** After a task completed *or* was skipped, the original is deleted from
-  `ingest`, so the bucket only holds videos that are still waiting (or failed: a failed task keeps
-  its input for a retry). The delete is conditional, `DELETE` with `If-Match: "<eTag>"`: if a newer
-  upload with the same name arrived during the transcode, *that* file is kept for its own task
-  instead of being deleted unseen. `object_store` has no conditional delete, so `storage.rs` signs a
-  DELETE URL with it and sends the request with the header itself. `--keep-input` turns the deleting
-  off. Files on disk (mock tasks) are never deleted.
+- **The input is consumed.** Once `completed` is confirmed, the original is deleted from `ingest`,
+  so the bucket only holds videos that are waiting, running or failed (a failed task keeps its input
+  for a restart). The delete is conditional, `DELETE` with `If-Match: "<eTag>"`: if a newer upload
+  with the same name arrived during the transcode, *that* file is kept for its own task instead of
+  being deleted unseen. `object_store` has no conditional delete, so `storage.rs` signs a DELETE URL
+  with it and sends the request with the header itself. `--keep-input` turns the deleting off.
+  Files on disk (mock tasks) are never deleted.
 - Two *different* videos with the same name overwrite each other's result. A production system would
   give each version its own folder (`final/<id>/<eTag>/…` plus a `latest.json` pointing at the current
   one), so nothing a player might be reading is ever overwritten. Not needed here.
@@ -448,7 +471,7 @@ INFO task{id=holiday-2024}: job done format="HLS" took_s="2.1" manifest=/data/ou
 | Signal | Effect |
 |---|---|
 | first SIGTERM or Ctrl+C | stop taking tasks, let running tasks finish, unregister, exit |
-| second SIGTERM or Ctrl+C | cancel running tasks (ffmpeg is killed, tasks report `failed: cancelled`), exit |
+| second SIGTERM or Ctrl+C | cancel running tasks (ffmpeg is killed, no job event), unregister, exit: the asset server restarts them elsewhere |
 
 In service mode ffmpeg runs in its own process group, so a Ctrl+C in the terminal reaches only the
 service and not ffmpeg directly; otherwise the first Ctrl+C would kill running transcodes.
@@ -482,12 +505,15 @@ The service is built to run as a Docker container:
 | `--mqtt-group` | `TRANSCODER_MQTT_GROUP` | `transcoders` |
 | `--mqtt-status-topic` | `TRANSCODER_MQTT_STATUS_TOPIC` | `dodoglass/status` |
 | `--mqtt-workers-topic` | `TRANSCODER_MQTT_WORKERS_TOPIC` | `dodoglass/workers` |
+| `--mqtt-jobs-topic` | `TRANSCODER_MQTT_JOBS_TOPIC` | `dodoglass/jobs` |
+| `--mqtt-transcode-topic` | `TRANSCODER_MQTT_TRANSCODE_TOPIC` | `dodoglass/transcode` |
+| `--stall-timeout` | `TRANSCODER_STALL_TIMEOUT` | `300` (seconds without progress) |
 | `--s3-endpoint` | `TRANSCODER_S3_ENDPOINT` | none (no S3) |
 | `--s3-access-key` | `TRANSCODER_S3_ACCESS_KEY` | |
 | `--s3-secret-key` | `TRANSCODER_S3_SECRET_KEY` (prefer this: arguments show in `ps`) | |
 | `--s3-region` | `TRANSCODER_S3_REGION` | `us-east-1` |
 | `--output-bucket` | `TRANSCODER_OUTPUT_BUCKET` | none (write to `--out`) |
-| `--keep-input` | `TRANSCODER_KEEP_INPUT=true` | off: inputs in a bucket are deleted after a completed or skipped task |
+| `--keep-input` | `TRANSCODER_KEEP_INPUT=true` | off: inputs in a bucket are deleted after a confirmed `completed` |
 | `--worker-id` | `TRANSCODER_WORKER_ID` | `<hostname>-<pid>` |
 | `--threads` | `TRANSCODER_THREADS` | `4` |
 | `--out` | `TRANSCODER_OUT` | `out` |
@@ -561,15 +587,9 @@ out/
         └── chunk-stream0-00001.m4s …
 ```
 
-With `--output-bucket` the same layout is in the bucket, plus the marker of the version it was made
-from:
-
-```
-s3://final/<task id>/        ← e.g. movies_The_Matrix__1999__matrix-48c3476c/
-├── hls/ …                   ← as above
-├── dash/ …
-└── source.json              ← {"input": {"bucket", "key"}, "etag", "formats", "completed_ms", "worker"}
-```
+With `--output-bucket` the same layout is in the bucket, below `s3://final/<task id>/` (e.g.
+`movies_The_Matrix__1999__matrix-48c3476c/hls/…`). Whether it is complete is in the catalogue, not in
+the bucket (`completed`, see [Jobs and restarts](#jobs-and-restarts)).
 
 Every job deletes and recreates its own `hls/` or `dash/` folder (in a bucket: the objects below
 that prefix), so segments from an earlier run with a different ladder never mix in. On disk (local

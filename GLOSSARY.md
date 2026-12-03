@@ -101,6 +101,11 @@ A Transcode job that ended without its output three times (its transcoder report
 died); it is not restarted again and waits for an admin.
 _Avoid_: Error, broken, dead
 
+**Closed**:
+A Transcode job that was to be restarted, but whose upload was no longer in `ingest` (or had been
+replaced); the reason is recorded on the job.
+_Avoid_: Cancelled, aborted
+
 **Restart**:
 Starting a Transcode job again because its last attempt ended without output; the upload is
 transcoded from the start. At most three attempts are made before the job is Failed.

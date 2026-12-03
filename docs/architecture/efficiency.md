@@ -106,15 +106,14 @@ request to be signed, which ffmpeg cannot do, so the transcoder runs a small HTT
 
 ## 3. No unnecessary work
 
-- **Duplicates are skipped.** A completed task leaves `final/<task id>/source.json` with the input's
-  eTag. Uploading the same file again costs reading that one small file instead of a full transcode:
-  for the 3 GB video, a fraction of a second instead of 176 s on 16 CPU cores. Different content with the same name is transcoded
-  and replaces the old result ([details](transcoder.md#duplicates-and-replacing)).
-- **The input bucket does not grow.** A transcoded (or skipped) original is deleted from `ingest`,
+- **The input bucket does not grow.** A transcoded original is deleted from `ingest`,
   conditionally on its eTag, so a newer upload with the same name is never lost
   ([details](transcoder.md#duplicates-and-replacing)). `ingest` only holds what is still waiting.
 - **One task per video at a time.** Two quick uploads of the same name don't transcode in parallel
-  and overwrite each other; the second waits, then usually finds the first's result and skips.
+  and overwrite each other; the second waits for the first.
+- **A dead transcoder's work is not lost.** The asset server restarts its jobs on another
+  transcoder (ADR 0008); an identical re-upload is transcoded again, since the transcoder keeps no
+  record of what it did.
 - **Filtering at the source.** The bucket's event rule only fires for `.mp4`, `.mov` and `.mkv`.
   Other uploads produce no message at all, so nothing wakes up for them. The transcoder checks again
   (case-insensitive).

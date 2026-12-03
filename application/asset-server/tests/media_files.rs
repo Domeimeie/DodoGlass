@@ -104,8 +104,8 @@ async fn a_re_upload_of_the_default_keeps_its_label_and_is_the_default_again_onc
         ])
     );
 
-    // A new version of `matrix.mkv`: the transcoder deletes its marker
-    // first, so it is Missing until the new `source.json` appears. Meanwhile
+    // A new version of `matrix.mkv`: the transcoder removes its old output
+    // first, so a reconcile finds it Missing until `completed`. Meanwhile
     // the other Ready one is shown as the default.
     app.start_retranscode(MATRIX).await;
     app.reconcile().await;

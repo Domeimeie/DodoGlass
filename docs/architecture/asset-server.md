@@ -8,7 +8,7 @@ belong to them. It plays both the *Library service* and the *Metadata service* o
 [system architecture](architecture.md); they can be split later if enrichment needs its own scaling.
 
 Terms are defined in `GLOSSARY.md` at the repository root; the decisions behind this page are recorded
-in `docs/adr/` (ADR 0001–0007).
+in `docs/adr/` (ADR 0002–0005, 0007, 0008; 0008 supersedes 0001 and 0006).
 
 | | |
 |---|---|
@@ -23,16 +23,14 @@ in `docs/adr/` (ADR 0001–0007).
 The tracer bullet (a Movie upload becomes listable), then Shows, TMDB metadata and Ratings, and one
 prioritised queue for every TMDB request.
 
-- **Marker listener** on `$share/assets/dodoglass/final` (ADR 0006): RustFS publishes every new
-  `<id>/source.json` in `final` there (QoS 1). The listener reads the standard S3 part of each
-  event, URL-decodes the keys (RustFS sends `abc%2Fsource.json`), handles several records per
-  message and ignores any other object. It reads the marker from `final` and places its Media file
-  as **Ready**, or makes a known one Ready again, then acknowledges the message; one that could not
-  be stored is not acknowledged and comes again. Handling the same marker twice changes nothing
-  (delivery is at least once). An unreadable marker is acknowledged and left to the reconcile's
-  warnings. The asset server does not listen to `dodoglass/ingest` or `dodoglass/status`, and does
-  not read `ingest` at all.
-- **Placement of Movies:** the marker's `input.key` `movies/<Name> (<Year>)/<label>.<ext>` creates
+- **Job listener** (ADR 0008), on one MQTT connection with a persistent session
+  (`--mqtt-session-expiry`, default 1 day), all in the group `assets`: uploads on
+  `dodoglass/ingest`, job events on `dodoglass/jobs`, worker registrations on
+  `dodoglass/workers/+`. It tracks a **Transcode job** per upload and places the Media file as
+  **Ready** when the job is Done; see [How a Media file gets in](#how-a-media-file-gets-in). Each
+  message is acknowledged once handled; one that could not be is not, and comes again. Every
+  message may arrive twice and changes nothing the second time.
+- **Placement of Movies:** the upload key in `completed`, `movies/<Name> (<Year>)/<label>.<ext>` creates
   the Movie (or finds it) and a Ready Media file whose id is the shared crate's task id. The key is
   read in NFC for placing and for the id (so NFC and NFD spellings are the same Movie and Media
   file), but stored as uploaded: S3 keys are byte-exact, and the admin API shows the real path. A
@@ -44,25 +42,18 @@ prioritised queue for every TMDB request.
 - **Several Media files per Movie:** each one's Label is its file name without the extension, made
   unique within the Movie (`matrix.mkv` + `matrix.mp4` → "matrix", "matrix (mp4)"; a number is
   added if that is taken too). The first one placed is the **Default media file**. A re-upload to
-  the same path keeps the id, Label and default flag; it is **Missing** while the transcoder
-  replaces its output (the old marker is deleted first) and Ready again with the new marker. Labels
+  the same path keeps the id, Label and default flag; it is Ready again with the new output. Labels
   and the default are kept per *owner* of the Media file (`media_file.is_default`, unique indexes
   per owner), so Movies and Episodes follow the same rules. The stored default only moves when the
   default is **removed**: the oldest remaining Ready Media file (by first placing) takes over, or,
   with none, the oldest remaining one whatever its state. While the default is Missing, the read
   API marks the oldest Ready Media file as default instead, without storing it; once the default is
   Ready again it is the default again.
-- **Reconciler**, the safety net for lost events (ADR 0001): at startup and every
-  `--reconcile-interval` seconds (default 300) every Media file is checked against
-  `final/<id>/source.json`; the marker listener runs the same check for one Media file. Its
-  manifest keys follow the `formats` in the marker.
-  - a Ready Media file whose marker is gone becomes **Missing**, and Ready again when it is back;
-    it is never deleted automatically;
-  - a Missing one whose marker is there becomes Ready (the marker is the source of truth);
-  - a folder in `final` with no Media file is placed from the `input.key` of its marker, as Ready,
-    if that key gives the folder's id.
-- **Not in the catalogue:** uploads still transcoding or whose transcode failed. They show in the
-  transcoder's status messages and as inputs left in `ingest` (ADR 0006).
+- **Reconciler:** at startup and every `--reconcile-interval` seconds (default 300) it checks that
+  the manifests of every Media file are in `final`: one gone makes a Ready Media file **Missing**
+  (never deleted), all back make it Ready again. It never places a Media file.
+- **Not in the read API:** uploads whose job is not Done. Admins see them as jobs
+  (`GET /admin/jobs`).
 - **Read API:** `GET /movies` lists the Movies that are not Hidden, with their Ready Media files:
   `[{"id", "name", "year", "media_files": [{"id", "label", "default", "manifests": {"hls", "dash"}}]}]`,
   the Media files ordered by Label. A matched Movie also has `tmdb_id`, `imdb_id`, `description`
@@ -117,18 +108,16 @@ prioritised queue for every TMDB request.
   once, in its original size, to
   `assets/posters/<TMDB file name>`; `GET /images/<key>` streams it. Browsing never calls TMDB.
 - **Admin API** (under `/admin`, no authentication, localhost only):
-  `GET /admin/media-files/<id>` → `{"id", "key", "label", "state"}` (`key`: the upload key its
-  marker records; `state`: `ready` or `missing`), 404 for an unknown id.
+  `GET /admin/media-files/<id>` → `{"id", "key", "label", "state"}` (`key`: the upload key;
+  `state`: `ready` or `missing`), 404 for an unknown id.
   `GET /admin/media-files?state=missing` → the same for every Missing Media file, by key (every
-  Media file without `state`). 400 for any other `state`: Processing and Failed are not in the
-  catalogue.
+  Media file without `state`). 400 for any other `state`: uploads not yet Ready are jobs.
   `PUT /admin/media-files/<id>/default` makes a Ready Media file the default of its Movie or Episode
   (204; 409 if it is not Ready or is Unassigned).
   `PATCH /admin/media-files/<id>` with `{"label"}` renames its Label (204; 409 if another Media file
   of the same Movie or Episode has it, 400 if empty).
-  `DELETE /admin/media-files/<id>` removes it: `final/<id>/` is deleted through the storage port
-  (`source.json` first, so a removal cut short never leaves a marker for the reconciler to place
-  again), then its row. Its Movie or Episode stays, Hidden if nothing Ready is left, with its
+  `DELETE /admin/media-files/<id>` removes it: `final/<id>/` is deleted through the storage port,
+  then its row. Its Movie or Episode stays, Hidden if nothing Ready is left, with its
   metadata and Locked fields; a new upload brings it back once transcoded.
   `DELETE /admin/movies/<id>`, `/admin/shows/<id>`, `/admin/shows/<id>/seasons/<n>` and
   `/admin/shows/<id>/seasons/<n>/episodes/<n>` delete a **Hidden** entry for good, with what is below
@@ -178,8 +167,8 @@ prioritised queue for every TMDB request.
   [Keeping Ratings current](#keeping-ratings-current).
 - **Database:** SQLite via Diesel, migrations in portable SQL run at startup. Tables so far: `movie`
   (with `folder_name`/`folder_year`, the placement identity, apart from the displayed `name`/`year`)
-  and `media_file` (`state` is `ready` or `missing`; a migration removed Processing and Failed
-  rows and the `error` column); `show` (same folder identity), `season`, `episode`, and `media_file.episode_id`
+  and `media_file` (`state` is `ready` or `missing`); `transcode_job` (see
+  [Transcode jobs](#transcode-jobs)); `show` (same folder identity), `season`, `episode`, and `media_file.episode_id`
   (a `CHECK` keeps a Media file from having both a `movie_id` and an `episode_id`);
   `movie_metadata` (match state, retry backoff, TMDB fields, `locked_fields` as a JSON array of field
   names; no row = not looked up yet) and `movie_candidate`; `show_metadata` and `show_candidate`
@@ -190,8 +179,6 @@ prioritised queue for every TMDB request.
   a locked field. `movie_metadata`, `show_metadata` and `episode_metadata` also hold the Rating:
   `rating`, `votes` and `rating_updated_ms` (when it was last fetched; `NULL` for entries matched
   before Ratings existed, which the sweep then fetches first).
-
-Not built yet: listing Hidden entries in the admin API (not part of the first spec).
 
 **Running it:** `go-task infra:up`, `go-task transcoder:serve-s3`, `go-task asset-server:serve`
 (HTTP on `127.0.0.1:8090`), then for example
@@ -222,77 +209,100 @@ Nothing that is uploaded is rejected: what does not fit waits for an admin inste
 
 ## How a Media file gets in
 
-**From upload to catalogue.** RustFS publishes bucket events on the MQTT broker; the transcoders and
-the asset server each subscribe to one topic:
+Every upload is a **Transcode job** the asset server tracks (ADR 0008). The transcoders take the
+uploads themselves; the asset server only listens and, when one dies, restarts its jobs.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor U as Uploader
     participant S as RustFS
     participant T as Transcoder
     participant A as Asset server
-
-    U->>S: upload to ingest
-    S-)T: via MQTT: dodoglass/ingest
-    T->>S: read video, write HLS + DASH to final
-    T->>S: write source.json last, delete input
-    S-)A: via MQTT: dodoglass/final
-    A->>S: read source.json
-    Note over A: place Media file as Ready,<br/>queue TMDB lookup
+    S-)T: dodoglass/ingest
+    S-)A: dodoglass/ingest
+    Note over A: job Queued
+    T-)A: accepted (dodoglass/jobs)
+    Note over A: Running
+    T->>S: write HLS + DASH to final
+    T-)A: completed (dodoglass/jobs)
+    T->>S: delete the input
+    Note over A: Done: Media file Ready,<br/>TMDB lookup queued
 ```
 
-- **Step 2:** RustFS publishes the upload on `dodoglass/ingest` through the broker (Mosquitto). Only
-  the transcoders subscribe (`$share/transcoders/…`), and each upload goes to exactly one of them.
-- **Step 4:** `source.json` is written **last**, so it means "complete" (ADR 0001).
-- **Step 5:** RustFS publishes only `source.json` on `dodoglass/final`. Only the asset server
-  subscribes (`$share/assets/…`, ADR 0006), so output never triggers a transcode.
-- The asset server never sees the upload itself: what is still transcoding or has failed is not in the
-  catalogue. It shows in the transcoder's status messages (`dodoglass/status`) and as inputs left in
-  `ingest`.
+- **Steps 1–2:** both subscribe to the uploads, each as its own group (`$share/transcoders/…`,
+  `$share/assets/…`): one transcoder takes each upload, and transcoding does not need the asset
+  server.
+- **Steps 4 and 7:** the transcoder waits for the broker's confirmation of each job event before it
+  starts, and before it deletes the input ([Transcoder](transcoder.md#jobs-and-restarts)).
+- The broker keeps the job events for the asset server while it is down (persistent session).
 
-**Where the Media file goes.** The upload key recorded in `source.json` decides (ADR 0003); the Media
-file's id is the same task id the transcoder used, computed from the key by a crate both depend on
-(ADR 0004):
+**When a transcoder dies.** Each transcoder registers on `dodoglass/workers/<worker>` with a last
+will: the broker clears the registration when the connection is lost.
+
+```mermaid
+sequenceDiagram
+    participant B as Broker
+    participant A as Asset server
+    participant T as Other transcoder
+    B-)A: dodoglass/workers/w1: empty (last will)
+    Note over A: jobs Running on w1:<br/>upload still in ingest?
+    A-)T: dodoglass/transcode: {bucket, key, etag}
+    T-)A: accepted (dodoglass/jobs)
+```
+
+A `failed` from the transcoder (ffmpeg hung, an upload failed) is handled the same way.
+
+### Transcode jobs
+
+```mermaid
+stateDiagram-v2
+    [*] --> Queued: upload
+    Queued --> Running: accepted
+    Running --> Done: completed
+    Running --> Queued: failed / gone,<br/>attempts left
+    Running --> Failed: third attempt
+    Queued --> Closed: upload gone
+    Failed --> Queued: admin restart
+```
+
+| Rule | |
+|---|---|
+| Attempts | 3 per round; a restart is the next attempt. After the third ends without `completed`, the job is **Failed** with its last error and waits for an admin |
+| Restart | checks that the upload is still in `ingest` with the job's eTag, then publishes `{bucket, key, etag}` on `dodoglass/transcode`; otherwise the job is **Closed**, with the reason |
+| Admin restart | `POST /admin/jobs/{id}/restart`: a new round of 3 attempts, for a Failed, Closed or Queued job |
+| New version | an upload with another eTag starts a new round (Queued, attempt 1) |
+| Duplicates | an event changes a job only in the state it expects: `failed` and a last will only end an attempt Running on that worker, `completed` for an older version places nothing |
+
+**Where the Media file goes.** The upload key in `completed` decides (ADR 0003); the Media file's id
+is the task id, computed from the key by a crate both services depend on (ADR 0004):
 
 ```mermaid
 flowchart LR
-    K["upload key<br/>from source.json"] --> P{"fits the<br/>upload layout?"}
-    P -->|"movies/Name (Year)/file"| M["Movie<br/>+ Media file, Ready"]
-    P -->|"shows/Name (Year)/Season n/SxxEyy…"| E["Show → Season → Episode<br/>+ Media file, Ready"]
-    P -->|"anything else"| U["Unassigned media file,<br/>Ready"]
+    K["upload key"] --> P{"fits the<br/>upload layout?"}
+    P -->|"movies/Name (Year)/file"| M["Movie<br/>+ Media file"]
+    P -->|"shows/…/SxxEyy…"| E["Show → Season → Episode<br/>+ Media file"]
+    P -->|"anything else"| U["Unassigned<br/>media file"]
 ```
 
-A Media file that is already known (a re-upload to the same path) keeps its Movie or Episode, Label and
-Locked fields and is simply Ready again.
-
-**The safety net.** Events can be lost: the asset server was down, the broker restarted. The reconcile
-compares the catalogue with `final` at startup and every few minutes:
-
-```mermaid
-flowchart LR
-    R["reconcile<br/>startup + every 300 s"] --> L["list final/*/source.json"]
-    L -->|"marker, but no Media file<br/>(event missed)"| P["place it as above"]
-    L -->|"Media file, but marker gone"| X["Missing"]
-    L -->|"marker back"| Y["Ready again"]
-```
+A Media file that is already known (a re-upload to the same path) keeps its Movie or Episode, Label
+and Locked fields and is simply Ready again.
 
 ### Media file states
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Ready: new source.json (event or reconcile)
-    Ready --> Missing: source.json gone (output deleted, or a re-upload is transcoding)
-    Missing --> Ready: source.json back
+    [*] --> Ready: job Done
+    Ready --> Missing: manifest gone
+    Missing --> Ready: manifests back
     Ready --> [*]: admin removes it
     Missing --> [*]: admin removes it
 ```
 
-- The catalogue only learns of a Media file once its transcode is complete (ADR 0006), so there is
-  no Processing or Failed state and no time limit.
-- Uploading to the **same path** again is a new version of the same Media file: the transcoder
-  deletes the old marker first, so it is Missing until the new one is written. Its Movie or
-  Episode, Label and Locked fields stay, and so does its place as the Default media file.
+- The reconcile (startup, every 300 s) checks the manifests in `final`; it never places anything.
+  The catalogue is the only record of what is Ready, so back up the database.
+- A re-upload to the **same path** is a new version of the same Media file: while the transcoder
+  replaces the output, a reconcile may find it Missing; `completed` makes it Ready again. Its Movie
+  or Episode, Label and Locked fields stay, and so does its place as the Default media file.
 - Only an admin removes a Media file; the asset server then deletes `final/<id>/` and the row. Output
   that disappears for any other reason makes it **Missing**, never deleted.
 - A Movie or Episode without a Ready Media file is **Hidden**, not deleted, so a re-upload comes back
@@ -520,19 +530,25 @@ no parameters, so opening the server's address in a browser shows where to go.
   Playback service's job.
 - `GET /images/<key>` streams an image from `assets`.
 
-**Admin API** under `/admin/...`: list Needs review and Unassigned media files, list Missing Media
-files (`?state=missing`, the only state filter), pick a Match, edit fields (which locks them; the
+**Admin API** under `/admin/...`: Transcode jobs (below), list Needs review and Unassigned media
+files, list Missing Media files (`?state=missing`, the only state filter), pick a Match, edit fields (which locks them; the
 Rating cannot be edited or locked), attach an Unassigned media file, set the Default media file,
 rename a Label, remove a Media file (which hands the default over for good), list and delete Hidden
 entries, refresh.
+
+| Jobs | |
+|---|---|
+| `GET /admin/jobs?state=failed,queued` | jobs in those states (`queued`, `running`, `done`, `failed`, `closed`; all without `state`), most recently changed first; 400 for another state |
+| `GET /admin/jobs/{id}` | `{"id", "key", "state", "worker", "attempt", "restarts", "last_error", "created_at", "updated_at"}`; 404 if unknown |
+| `POST /admin/jobs/{id}/restart` | a new round of attempts; answers the job (Queued, or Closed if the upload is gone); 409 if Running or Done |
 
 ## Changes outside the asset server
 
 | Where | Change |
 |---|---|
 | Transcoder | task id = readable prefix + 8 hex of SHA-256 over the NFC-normalised key (ADR 0004), moved into a shared crate |
-| Transcoder | `source.json` stores `input` as `{"bucket": …, "key": …}`; its schema (`OutputMarker`) moved into the shared crate, so both read and write the same type |
-| `infra/init.sh` | creates the bucket `assets`; sets the event rule on `final` (`source.json` → `dodoglass/final`, ADR 0006) |
+| Transcoder | job events on `dodoglass/jobs`, restarts from `dodoglass/transcode`; their schema is in the shared crate (ADR 0008) |
+| `infra/init.sh` | creates the bucket `assets`; no event rule on `final` |
 | `final` bucket | existing outputs deleted and re-uploaded (new ids, no migration) |
 
 ## Open points

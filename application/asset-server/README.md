@@ -1,10 +1,10 @@
 # DodoGlass Asset server
 
-The catalogue of Movies, Shows (Seasons, Episodes) and their Media files. It learns of a Media file
-once its transcode is complete: RustFS announces each new output marker (`<id>/source.json`) in
-`final` on `dodoglass/final` (ADR 0006), and the asset server places it as Ready from the upload
-path the marker records (ADR 0003). A periodic reconcile against `final` catches lost events and
-gone outputs (ADR 0001). New Movies and Shows are matched against
+The catalogue of Movies, Shows (Seasons, Episodes) and their Media files. It tracks every upload as
+a Transcode job, from `dodoglass/ingest` and the transcoders' job events, restarts the jobs of
+transcoders that died, and places the Media file as Ready from its upload path once the job is Done
+(ADR 0008, ADR 0003). A periodic reconcile marks Media files whose output is gone from `final`
+Missing. New Movies and Shows are matched against
 TMDB (a Show's Seasons and Episodes by number), and their images stored in `assets`. Their
 Ratings (TMDB's user score) are kept current by a periodic sweep (ADR 0005). The HTTP API serves
 the catalogue and the images. Every TMDB request goes through one prioritised queue and one
@@ -23,8 +23,8 @@ From the repository root:
 go-task dev                         # infra, then transcoder, asset server (127.0.0.1:8090) and docs;
                                     # Ctrl+C stops the three services, the infra keeps running
 go-task infra:upload KEY="movies/The Matrix (1999)/matrix.mkv" -- application/transcoder/sample.mp4
-curl -s localhost:8090/movies       # listed as soon as the transcode is complete (its marker's
-                                    # event; or the next reconcile: every 300 s, --reconcile-interval)
+curl -s localhost:8090/admin/jobs   # its Transcode job: queued, running, done
+curl -s localhost:8090/movies       # listed once the job is Done
 ```
 
 To run the asset server alone, e.g. to read only its log: `go-task infra:up`, then
@@ -40,14 +40,14 @@ run at startup.
 
 | Flag | Environment variable | Default | |
 |---|---|---|---|
-| `--mqtt-url` | `ASSETS_MQTT_URL` | `mqtt://localhost:1883` | broker the marker events arrive through |
-| `--mqtt-topic` | `ASSETS_MQTT_TOPIC` | `dodoglass/final` | topic of the new output markers in `final` |
+| `--mqtt-url` | `ASSETS_MQTT_URL` | `mqtt://localhost:1883` | the broker |
+| `--mqtt-ingest-topic`, `--mqtt-jobs-topic`, `--mqtt-workers-topic` | `ASSETS_MQTT_INGEST_TOPIC`, … | `dodoglass/ingest`, `dodoglass/jobs`, `dodoglass/workers` | what it subscribes to |
+| `--mqtt-transcode-topic` | `ASSETS_MQTT_TRANSCODE_TOPIC` | `dodoglass/transcode` | where it publishes restarts |
 | `--mqtt-group` | `ASSETS_MQTT_GROUP` | `assets` | shared-subscription group |
-| `--final-bucket`, `--assets-bucket` | `ASSETS_FINAL_BUCKET`, `ASSETS_ASSETS_BUCKET` | `final`, `assets` | the buckets it reads and writes; it does not use `ingest` |
-| `--reconcile-interval` | `ASSETS_RECONCILE_INTERVAL` | `300` | seconds between two reconciles |
-
-The ingest topic, the status topic and the ingest bucket are no longer settings: the asset server
-does not read them (ADR 0006).
+| `--mqtt-client-id` | `ASSETS_MQTT_CLIENT_ID` | `assets-<hostname>` | names the persistent session: keep it stable |
+| `--mqtt-session-expiry` | `ASSETS_MQTT_SESSION_EXPIRY` | `1d` | how long the broker keeps job messages while the asset server is down |
+| `--ingest-bucket`, `--final-bucket`, `--assets-bucket` | `ASSETS_INGEST_BUCKET`, … | `ingest`, `final`, `assets` | `ingest` is only checked before a restart |
+| `--reconcile-interval` | `ASSETS_RECONCILE_INTERVAL` | `300` | seconds between two checks of the outputs in `final` |
 
 With a TMDB key, every TMDB request (images included) goes through one queue: new entries first,
 then retries, then Ratings (ADR 0007). New entries are queued as soon as they are placed, so there is
@@ -78,9 +78,9 @@ Other tasks (from this folder): `go-task test`, `go-task lint`, `go-task fmt`, `
 | Module | What it does |
 |---|---|
 | `catalogue/` | The core: placing finished uploads (`placement.rs`), Media file states (Ready, Missing), Labels and the Default media file per owner (`media_files.rs`), Movies and what viewers see, including which Media file is shown as default (`movies.rs`), Shows, Seasons and Episodes (`shows.rs`), Unassigned media files and attaching them (`unassigned.rs`), TMDB outcomes (`match_state.rs`: the `MatchState` of an entry), what the TMDB queue reads: entries still to look up and whether one is due (`lookups.rs`) and Locked fields of Movies (`metadata.rs`) and of Shows, Seasons and Episodes (`show_metadata.rs`), Ratings, which are stale, and what fetching them writes (`ratings.rs`), fields edited by hand (locking them), unlocking, and what a picked Match or refresh applies to (`corrections.rs`), the admin's changes: default, Labels, removing Media files, deleting Hidden entries (`admin.rs`), listing Hidden entries (`hidden.rs`). Everything else goes through it |
-| `ports/` | Marker events (`marker_events.rs`, MQTT in `mqtt_markers.rs` on top of `mqtt_client.rs`), buckets (`storage.rs`), the clock (`clock.rs`: the time, and waiting for one, which a fake clock does by moving forward), TMDB (`tmdb.rs`: the `Tmdb` trait and the reqwest client; 429 is `RateLimited` with its `Retry-After`) |
-| `markers/` | The marker listener: S3 events for `<id>/source.json` in `final` → `Reconciler::marker_seen` (that one Media file), ack after storing |
-| `reconcile.rs` | Output markers in `final` → Ready, Missing; unseen outputs placed from their marker, their entries queued for TMDB. One Media file for the marker listener, all of them at startup and periodically |
+| `ports/` | The broker (`broker.rs`: messages in, restarts out; MQTT in `mqtt_broker.rs` on top of `mqtt_client.rs`), buckets (`storage.rs`), the clock (`clock.rs`: the time, and waiting for one, which a fake clock does by moving forward), TMDB (`tmdb.rs`: the `Tmdb` trait and the reqwest client; 429 is `RateLimited` with its `Retry-After`) |
+| `jobs/` | The job listener (ADR 0008): uploads, job events and worker registrations → `catalogue/jobs.rs`; `completed` places the Media file and queues its entries for TMDB; restarts (check `ingest`, publish on `dodoglass/transcode`) for it and for `POST /admin/jobs/{id}/restart`; ack after handling |
+| `reconcile.rs` | Manifests of every Media file in `final` → Missing, or Ready again; never places. At startup and periodically |
 | `queue/` | The TMDB queue (ADR 0007): jobs by priority, one per entry (`mod.rs`); the worker that works it off, fills it from the catalogue at startup and runs the rating sweep (`worker.rs`); the rate limiter every TMDB request goes through, and `Limited`, a `Tmdb` behind it as an admin's or a queued job's (`limiter.rs`) |
 | `matcher/` | TMDB lookups for new Movies and Shows (strict Match, Needs review, retries with backoff, 429 queued again), Seasons and Episodes of matched Shows by number, image download (`mod.rs`); one queue job: whatever is due for one entry (`jobs.rs`); fetching a stale Rating (`ratings.rs`); the lookups an admin asks for: picking a Match, refresh, attaching to a new Movie or Show from a TMDB id (`admin.rs`) |
 | `http/` | axum routes, one module per part of the API (`movies.rs`, `shows.rs`, `images.rs`), merged in `mod.rs`. Handlers take `State<Catalogue>`, or `State<Matcher>` for what needs TMDB (both from `ApiState`; that Matcher's requests go ahead of queued jobs). The admin API is `http/admin/` (`media_files.rs`, `hidden.rs`, `review.rs`, `unassigned.rs`, `corrections.rs`: Match, refresh, edit and unlock), nested under `/admin`: add a module there and merge its `routes()` (paths relative to `/admin`) in `admin/mod.rs` |
@@ -90,7 +90,7 @@ Other tasks (from this folder): `go-task test`, `go-task lint`, `go-task fmt`, `
 ## Writing a scenario test
 
 Tests drive the whole asset server in-process through its HTTP API, using `tests/common/mod.rs`.
-They describe inputs (finished transcodes and their marker events, outputs disappearing, time
+They describe inputs (uploads, job events, workers going away, outputs disappearing, time
 passing) and assert only on HTTP responses: never on database rows or internal structs (the one
 exception, `tests/media_file_owner.rs`, tries a CHECK the catalogue never trips with plain SQL on
 the real migrations). Nothing runs on a timer.
@@ -104,7 +104,7 @@ use serde_json::json;
 async fn a_movie_upload_is_listed_once_its_transcode_is_ready() {
     let app = TestApp::start().await;              // empty catalogue, empty buckets
 
-    // Output + source.json in final, and RustFS's event for the marker → marker listener.
+    // Upload, accepted, output in final, completed → job listener.
     app.finish_transcode("movies/The Matrix (1999)/matrix.mkv").await;
 
     assert_eq!(app.get_json("/movies").await[0]["name"], json!("The Matrix"));
@@ -113,15 +113,16 @@ async fn a_movie_upload_is_listed_once_its_transcode_is_ready() {
 
 What `TestApp` offers:
 
-- **Inputs:** `finish_transcode(key)` (the output and `<id>/source.json` for upload `key` appear in
-  `final`, and the marker's event goes through the marker listener),
-  `finish_transcode_without_event(key)` (the same, but the event is lost: only a reconcile finds
-  it), `start_retranscode(key)` (a re-upload: the transcoder deletes the old marker, no event),
-  `lose_output(key)` (output deleted, then a reconcile: Missing), `send_marker_event(payload)` with
-  `common::final_event(&[keys])` (RustFS's event for those objects in `final`, form-encoded, several
-  records; e.g. the same marker twice, or other files), `put(&app.buckets.final_, key, bytes)` for
-  anything else in a bucket (`buckets.final_`, `buckets.assets` are `object_store` in memory),
-  `delete_prefix(&bucket, prefix)`.
+- **Inputs:** `finish_transcode(key)` (upload, `accepted` on `common::WORKER`, output in `final`,
+  `completed`), or step by step: `upload(key)` (a new version in `ingest` and its event; returns the
+  eTag), `accept(key, worker)`, `complete(key, worker)`, `fail(key, worker, error)`,
+  `worker_gone(worker)` (its last will), `remove_upload(key)`; `start_retranscode(key)` (a re-upload
+  a transcoder has started on: old output removed), `lose_output(key)` (output deleted, then a
+  reconcile: Missing). Raw messages: `send_job_event(json)` (build one with
+  `job_event(key, worker, json!({"event": …}))`), `send(Source::Ingest, common::ingest_event(&[(key,
+  etag)]))`. `published_tasks()` lists the restarts published on `dodoglass/transcode`.
+  `put(&bucket, key, bytes)`, `delete_prefix(&bucket, prefix)` for the buckets (`buckets.ingest`,
+  `buckets.final_`, `buckets.assets` are `object_store` in memory).
 - **TMDB:** `app.tmdb` is a `FakeTmdb` (`tests/common/tmdb.rs`), empty by default (every search
   finds nothing). `add_movie(common::tmdb::movie(603, "The Matrix", 1999))` (with a Rating:
   `MovieDetails { rating: tmdb::rated(8.2, 26_000), ..tmdb::movie(...) }`, the same for Shows),
@@ -152,10 +153,9 @@ What `TestApp` offers:
   `(status, content type, body)`, `send_json(method, uri,
   body)`, `request(request)`.
 
-`finish_transcode` and `send_marker_event` return once the marker listener has acknowledged the
-message, so the next line can rely on it being stored. Each `TestApp` has its own in-memory SQLite database with the real
+Every input returns once the job listener has acknowledged its messages, so the next line can rely on it being stored. Each `TestApp` has its own in-memory SQLite database with the real
 migrations, so tests run in parallel. A new port's fake goes into `tests/common/` (like `tmdb.rs`)
-and is passed to `App::start` next to the buckets, the clock and TMDB (`FakeTmdb::new(clock)`
+and is passed to `App::start` next to the buckets, the clock, TMDB and the restart publisher (`FakeTmdb::new(clock)`
 shares the test's clock).
 
 Put scenarios in a file per topic (`tests/movies.rs`, `tests/media_files.rs`, `tests/shows.rs`, ...), each starting with

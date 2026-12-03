@@ -1,8 +1,7 @@
-//! Media file states. The catalogue only learns of a Media file once its
-//! transcode is complete, from its output marker in `final` (ADR 0001, ADR
-//! 0006), so a Media file is Ready from the start. It is Missing while its
-//! marker is gone from `final` (its output was deleted, or a re-upload is
-//! being transcoded), and Ready again once the marker is back.
+//! Media file states. A Media file is placed once its Transcode job is
+//! Done (ADR 0008), so it is Ready from the start. It is Missing while the
+//! reconcile finds a manifest gone from `final` (its output was deleted, or a
+//! re-upload is being transcoded), and Ready again once they are back.
 
 use anyhow::Result;
 use diesel::prelude::*;
@@ -76,7 +75,7 @@ pub struct TrackedMediaFile {
 #[derive(Debug, Clone, Serialize)]
 pub struct MediaFileStatus {
     pub id: String,
-    /// The upload key, as the output marker records it.
+    /// The upload key, byte for byte as uploaded.
     pub key: String,
     pub label: String,
     pub state: MediaFileState,
@@ -468,9 +467,8 @@ impl Catalogue {
             .await
     }
 
-    /// The output marker of known Media file `id` was found: it is Ready
-    /// (again), with these manifests. The marker is the source of truth
-    /// (ADR 0001).
+    /// The output of known Media file `id` is in `final` again: it is Ready
+    /// (again), with these manifests.
     pub async fn output_found(&self, id: &str, manifests: Manifests) -> Result<()> {
         let id = id.to_string();
         let now = self.clock.now_ms();

@@ -5,7 +5,8 @@ format in one manifest. Give it one file or a whole folder; several videos are t
 parallel. Progress is shown in a full-screen terminal interface, or as plain text when run headless.
 
 With `--service` it runs unattended instead: it registers on PubSub, waits for tasks, transcodes them
-and publishes status. That is how it runs on the platform, later as a Docker container. On MQTT and
+and publishes job events (`accepted`, `completed`, `failed`, each confirmed by the broker before it
+goes on) and status. That is how it runs on the platform, later as a Docker container. On MQTT and
 RustFS it transcodes every video uploaded to the `ingest` bucket into the `final` bucket, streaming
 in and out: the video never lands on the transcoder's disk ([Efficiency](../../docs/architecture/efficiency.md)).
 
@@ -113,8 +114,9 @@ go-task infra:upload -- application/transcoder/sample.mp4   # from the repositor
 Each upload of a `.mp4`, `.mov` or `.mkv` to `ingest` becomes a task; the result goes to
 `final/<task id>/hls/` and `final/<task id>/dash/` (`sample.mp4` → `final/sample-de8f39c7/`, see
 [task ids](../../docs/architecture/transcoder.md#task-ids)), and the original is removed from
-`ingest` (unless `--keep-input`). Uploading the same file again is skipped; a different file with
-the same key replaces the result. Details: [architecture page](../../docs/architecture/transcoder.md#the-mqtt-backend).
+`ingest` once `completed` is confirmed (unless `--keep-input`). Uploading the same key again
+replaces the result. Restarts from the asset server arrive on `dodoglass/transcode` and run like
+uploads; an ffmpeg without progress for `--stall-timeout` seconds is stopped and the task `failed`. Details: [architecture page](../../docs/architecture/transcoder.md#the-mqtt-backend).
 
 ### On the mock PubSub
 
@@ -143,9 +145,11 @@ Only `input` is required. The output goes to `<out>/<id>/`.
 | `--service` | `TRANSCODER_SERVICE=true` | off |
 | `--pubsub mock\|mqtt` | `TRANSCODER_PUBSUB` | `mock` |
 | `--mqtt-url`, `--mqtt-topic`, `--mqtt-group` | `TRANSCODER_MQTT_*` | `mqtt://localhost:1883`, `dodoglass/ingest`, `transcoders` |
+| `--mqtt-jobs-topic`, `--mqtt-transcode-topic` | `TRANSCODER_MQTT_JOBS_TOPIC`, `TRANSCODER_MQTT_TRANSCODE_TOPIC` | `dodoglass/jobs`, `dodoglass/transcode` |
+| `--stall-timeout` | `TRANSCODER_STALL_TIMEOUT` | `300` seconds without progress from ffmpeg |
 | `--s3-endpoint`, `--s3-access-key`, `--s3-secret-key` | `TRANSCODER_S3_*` | none |
 | `--output-bucket` | `TRANSCODER_OUTPUT_BUCKET` | none: write to `--out` |
-| `--keep-input` | `TRANSCODER_KEEP_INPUT` | off: delete inputs after a completed or skipped task |
+| `--keep-input` | `TRANSCODER_KEEP_INPUT` | off: delete inputs after a confirmed `completed` |
 | `--mock-dir` | `TRANSCODER_MOCK_DIR` | `mock-pubsub` |
 | `--worker-id` | `TRANSCODER_WORKER_ID` | `<hostname>-<pid>` |
 | `--log-format text\|json` | `TRANSCODER_LOG_FORMAT` | `text` |

@@ -20,7 +20,7 @@ from pathlib import Path
 
 TASK_CHANNEL = "transcode.tasks"
 STATUS_CHANNEL = "transcode.status"
-FINAL_EVENTS = {"completed", "failed", "rejected", "skipped"}
+FINAL_EVENTS = {"completed", "failed", "rejected"}
 # The file types the transcoder accepts (pubsub::VIDEO_EXTENSIONS).
 VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv"}
 

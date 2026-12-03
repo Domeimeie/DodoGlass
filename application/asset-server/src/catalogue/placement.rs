@@ -1,4 +1,4 @@
-//! Placing a finished upload, from the input key its output marker records:
+//! Placing a finished upload, from its upload key:
 //! its path says which Movie or Episode it belongs to and gives it
 //! its Label (ADR 0003); its key gives the Media file id (ADR 0004).
 
@@ -11,10 +11,9 @@ use super::media_files::{Manifests, Owner, Placed};
 use super::{Catalogue, EntryId, media_files, movies, shows};
 
 impl Catalogue {
-    /// An output marker in `final` for a Media file the catalogue does not
-    /// know: the Media file for input `key` is placed in the Movie or Episode
-    /// its path names (an Unassigned media file if the path doesn't fit), and
-    /// is Ready with `manifests`. Placing the same key again is idempotent.
+    /// The Transcode job of upload `key` is Done: its Media file is placed in
+    /// the Movie or Episode its path names (an Unassigned media file if the
+    /// path doesn't fit), and is Ready with `manifests`. Placing the same key again is idempotent.
     ///
     /// Returns the entries the Media file was placed in, outermost first (a
     /// Movie; or a Show, Season and Episode), whether they are new or not:

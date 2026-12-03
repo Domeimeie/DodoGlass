@@ -31,47 +31,39 @@ Setting it up on a new machine: see [Setup](setup.md). Files: `infra/` in the re
 
 ```mermaid
 flowchart LR
-    User([upload<br/>movie.mkv]) -->|S3 PUT| Ingest
-    subgraph RustFS["RustFS (Docker)"]
-        Ingest[("bucket<br/>ingest")]
-        Final[("bucket<br/>final")]
-        Assets[("bucket<br/>assets")]
+    User([upload]) -->|S3 PUT| Ingest
+    subgraph RustFS
+        Ingest[("ingest")]
+        Final[("final")]
     end
-    Ingest -.->|"event: ObjectCreated<br/>only .mp4 .mov .mkv"| Broker
-    Final -.->|"event: ObjectCreated<br/>only source.json"| FinalTopic
-    subgraph Mosquitto["Mosquitto (Docker)"]
-        Broker{{"topic<br/>dodoglass/ingest"}}
-        FinalTopic{{"topic<br/>dodoglass/final"}}
-    end
-    Broker -->|"$share/transcoders"| T[Transcoder<br/>native]
-    FinalTopic -->|"$share/assets"| A[Asset server<br/>native]
-    Ingest -->|reads the video| T
-    T -->|"HLS + DASH,<br/>source.json last"| Final
-    Final -->|"reads output markers<br/>(event + reconcile)"| A
-    A ---|images| Assets
+    Ingest -.->|"event, only<br/>.mp4 .mov .mkv"| Broker{{Mosquitto}}
+    Broker --> T[Transcoder]
+    Broker --> A[Asset server]
+    T -->|"job events"| Broker
+    A -->|"restarts"| Broker
+    Ingest -->|video| T
+    T -->|"HLS + DASH"| Final
 ```
 
-1. A video is uploaded to the bucket `ingest`.
-2. When the upload is **complete**, RustFS checks the bucket's event rule. If the key ends in `.mp4`,
-   `.mov` or `.mkv`, it publishes an event to the MQTT topic `dodoglass/ingest`.
-3. The transcoder, subscribed to that topic, receives the event, reads the video from `ingest`,
-   transcodes it and writes the result to `final`.
+| Topic | From | To |
+|---|---|---|
+| `dodoglass/ingest` | RustFS: a complete upload of `.mp4`, `.mov`, `.mkv` to `ingest` | transcoders (`$share/transcoders`), asset server (`$share/assets`) |
+| `dodoglass/jobs` | transcoder: `accepted`, `completed`, `failed`, each confirmed (QoS 1) | asset server |
+| `dodoglass/transcode` | asset server: restart `{bucket, key, etag}` | transcoders (`$share/transcoders`) |
+| `dodoglass/workers/<worker>` | transcoder: registration (retained); empty from its last will | asset server |
+| `dodoglass/status` | transcoder: progress, best-effort | anyone watching |
 
-4. Once the output is complete, the transcoder writes `final/<id>/source.json` last. RustFS
-   publishes that object's event to `dodoglass/final` (and no other object's in `final`).
-5. The [asset server](asset-server.md), subscribed to `dodoglass/final` as its own
-   shared-subscription group (`assets`), reads the marker and places the Media file in the
-   catalogue as Ready (ADR 0006). A periodic reconcile of `final` catches events that were lost.
-   The bucket `assets` holds the images it stores.
+1. A video is uploaded to `ingest`; when the upload is **complete**, RustFS publishes an event on
+   `dodoglass/ingest`.
+2. One transcoder takes it, reads the video from `ingest` and writes HLS and DASH to `final`; the
+   [asset server](asset-server.md) opens a Transcode job for it.
+3. The transcoder reports `accepted` and `completed` on `dodoglass/jobs`; the asset server places
+   the Media file as Ready and stores images in `assets`. When a transcoder dies, the asset server
+   restarts its jobs on `dodoglass/transcode` (ADR 0008).
 
-**Why `final` has an event rule now.** It used to have none, so that the transcoder's own output
-would not trigger new transcodes. That cannot happen with the rule on its own topic: the transcoders
-subscribe only to `dodoglass/ingest`, and only the asset server listens to `dodoglass/final`. The
-rule matches only `source.json`, so the many segment files of an output produce no messages, and
-the catalogue only learns of finished output.
-
-All five steps are built and tested. How the transcoder does step 3 without storing the video on
-its own disk: [Transcoder](transcoder.md#inputs-and-outputs-in-buckets) and [Efficiency](efficiency.md).
+`final` has no event rule: the catalogue learns of output from `completed`, so output never
+triggers anything. How the transcoder works without storing the video on its own disk:
+[Transcoder](transcoder.md#inputs-and-outputs-in-buckets) and [Efficiency](efficiency.md).
 
 ## Networking
 
@@ -114,8 +106,7 @@ open it to the other containers and the host, without login. **Development only.
 
 ### RustFS event targets (environment variables)
 
-An MQTT target has one topic, so each topic is a target of its own: `primary` for
-`dodoglass/ingest`, `final` for `dodoglass/final`.
+One MQTT target, `primary`, for `dodoglass/ingest`.
 
 | Variable | Value | Meaning |
 |---|---|---|
@@ -124,10 +115,8 @@ An MQTT target has one topic, so each topic is a target of its own: `primary` fo
 | `RUSTFS_NOTIFY_MQTT_BROKER_PRIMARY` | `mqtt://mosquitto:1883` | The broker, by its Compose service name |
 | `RUSTFS_NOTIFY_MQTT_TOPIC_PRIMARY` | `dodoglass/ingest` | Topic the events are published to |
 | `RUSTFS_NOTIFY_MQTT_QOS_PRIMARY` | `1` | *At least once*: the broker acknowledges each message. With QoS 0 an event can be lost silently |
-| `RUSTFS_NOTIFY_MQTT_ENABLE_FINAL` … `_QOS_FINAL` | `on`, `mqtt://mosquitto:1883`, `dodoglass/final`, `1` | The same for the target `final` |
 
-A target's ID, needed by an event rule, is its ARN: `arn:rustfs:sqs:us-east-1:primary:mqtt` and
-`arn:rustfs:sqs:us-east-1:final:mqtt` (format `arn:rustfs:sqs:<region>:<target name>:<type>`).
+A target's ID, needed by an event rule, is its ARN: `arn:rustfs:sqs:us-east-1:primary:mqtt` (format `arn:rustfs:sqs:<region>:<target name>:<type>`).
 Changing these variables recreates the `rustfs` container on the next `go-task infra:up`; the
 bucket contents stay in the volume. The RustFS docs only name two of the MQTT
 variables; the full list is in the RustFS source, `crates/config/src/notify/mqtt.rs`.
@@ -149,22 +138,6 @@ filter:
 Suffix matching is **case-sensitive**: `MOVIE.MKV` does not trigger an event. The transcoder should
 check the file type itself as well.
 
-### Event rule: `infra/final-notification.json`
-
-One rule on the bucket `final`, for the output markers only, to the target `final`:
-
-```json
-{
-  "Id": "final-marker",
-  "QueueArn": "arn:rustfs:sqs:us-east-1:final:mqtt",
-  "Events": ["s3:ObjectCreated:*"],
-  "Filter": { "Key": { "FilterRules": [{ "Name": "suffix", "Value": "source.json" }] } }
-}
-```
-
-The key in the event is form-encoded including the slash (`abc-1%2Fsource.json`); the asset server
-decodes it like the transcoder does. It ignores any key that is not `<id>/source.json`.
-
 ### Setup as code: `infra/init.sh`
 
 The buckets and the event rules live inside RustFS's data volume, not in git. Clicking them together
@@ -175,9 +148,9 @@ it on every `docker compose up` instead:
 2. create `ingest`, `final` and `assets` unless they exist,
    and the empty folders `movies/` and `shows/` in `ingest` (marker objects: S3 has no real folders,
    so without them a folder vanishes once its last upload is consumed; not videos, so no event),
-3. set the event rule of `ingest` from `ingest-notification.json` and that of `final` from
-   `final-notification.json`. Each call *replaces* the bucket's whole notification config, so the
-   files are the single source of truth.
+3. set the event rule of `ingest` from `ingest-notification.json`, and an empty one on `final`.
+   Each call *replaces* the bucket's whole notification config, so the file is the single source
+   of truth.
 
 It is **idempotent**: running it again changes nothing. Tested on an existing setup and on an empty
 RustFS volume.
@@ -237,5 +210,6 @@ Findings:
   anonymous clients. Fine on a developer machine; a real deployment would use secrets from the
   environment and a broker with login and TLS.
 - **Lost events.** If the broker is down when a video is uploaded, the event can be lost. RustFS can
-  buffer events on disk (`RUSTFS_NOTIFY_MQTT_QUEUE_DIR_PRIMARY`, `..._FINAL`); not configured yet.
-  A lost `dodoglass/final` event only delays a Media file until the asset server's next reconcile.
+  buffer events on disk (`RUSTFS_NOTIFY_MQTT_QUEUE_DIR_PRIMARY`); not configured yet. Job events
+  are not lost: the transcoder waits for their confirmation, and the asset server's persistent
+  session keeps them while it is down.
