@@ -6,6 +6,7 @@
 
 mod corrections;
 mod hidden;
+mod jobs;
 mod media_files;
 mod review;
 mod unassigned;
@@ -18,6 +19,7 @@ pub fn routes() -> Router<ApiState> {
     Router::new()
         .merge(corrections::routes())
         .merge(hidden::routes())
+        .merge(jobs::routes())
         .merge(media_files::routes())
         .merge(review::routes())
         .merge(unassigned::routes())

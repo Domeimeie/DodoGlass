@@ -276,7 +276,7 @@ async fn removing_a_media_file_deletes_its_output_in_final_and_its_entry() {
     assert_eq!(labels(&app).await, vec!["matrix"]);
     assert_eq!(
         outputs(&app, MATRIX).await.len(),
-        3,
+        2,
         "the other output stays"
     );
 }

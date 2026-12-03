@@ -1,15 +1,22 @@
 //! Unattended service mode: register on PubSub, take tasks, transcode them,
-//! publish status. Logs go to stdout through `tracing`; there is no TUI.
+//! publish job events and status. Logs go to stdout through `tracing`; there
+//! is no TUI.
+//!
+//! No message, no work (ADR 0008): a task starts only once its `accepted`
+//! is confirmed by the broker, and its input is deleted (and its message
+//! acknowledged) only once `completed` is. Whatever is not confirmed leaves
+//! the message unacknowledged and the input in place. The transcoder keeps
+//! no state of its own: the asset server tracks the jobs and restarts them.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use dodoglass_ids::{OutputMarker, SourceObject};
+use futures_util::future::BoxFuture;
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tracing::{Instrument, debug, error, info, info_span, warn};
@@ -18,10 +25,11 @@ use crate::config::Config;
 use crate::ffmpeg::{self, Format, OutDir, Video};
 use crate::probe;
 use crate::pubsub::{
-    Input, PubSub, Publisher, StatusEvent, StatusMessage, Task, WorkerInfo, now_ms,
+    Input, JobEvent, JobMessage, ManifestKeys, PubSub, Publisher, StatusEvent, StatusMessage, Task,
+    WorkerInfo, now_ms,
 };
 use crate::runner::{self, Event, Outcome};
-use crate::storage::{Removal, Storage};
+use crate::storage::Removal;
 use crate::upload::UploadServer;
 
 /// How many of ffmpeg's last log lines to keep for the error message of a failed job.
@@ -32,13 +40,51 @@ pub struct Settings {
     pub config: Config,
     pub output: Output,
     /// Needed for tasks whose input is an object in a bucket.
-    pub storage: Option<Arc<Storage>>,
+    pub storage: Option<Arc<dyn ObjectStorage>>,
     pub formats: Vec<Format>,
     /// How many tasks run at the same time.
     pub slots: usize,
     /// Keep inputs in their bucket after a completed or skipped task
     /// (default: delete them, so the input bucket only holds what is waiting).
     pub keep_input: bool,
+    /// The hang watchdog: an ffmpeg run that reports no progress for this
+    /// long is stopped, and the task fails.
+    pub stall_timeout: Duration,
+    /// The programs run: `ffmpeg` and `ffprobe` from the `PATH`, stand-ins in tests.
+    pub tools: Tools,
+}
+
+pub struct Tools {
+    pub ffmpeg: String,
+    pub ffprobe: String,
+}
+
+impl Default for Tools {
+    fn default() -> Self {
+        Tools {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+        }
+    }
+}
+
+/// What the service needs of object storage (S3 in production).
+pub trait ObjectStorage: Send + Sync {
+    /// A URL ffmpeg can read the object from.
+    fn read_url<'a>(&'a self, bucket: &'a str, key: &'a str) -> BoxFuture<'a, Result<String>>;
+    /// Deletes everything below `prefix/`; returns how many objects.
+    fn delete_prefix<'a>(
+        &'a self,
+        bucket: &'a str,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<usize>>;
+    /// Deletes the object only if it is still version `etag`.
+    fn delete_if_unchanged<'a>(
+        &'a self,
+        bucket: &'a str,
+        key: &'a str,
+        etag: &'a str,
+    ) -> BoxFuture<'a, Result<Removal>>;
 }
 
 /// Where results go.
@@ -79,19 +125,20 @@ impl Context {
     }
 }
 
-/// Written to `<output>/<task id>/source.json` after a task completed: which
-/// version of which input the output was made from. A new event for the same
-/// version (same eTag) and formats is then skipped. The asset server reads it
-/// too, to learn which upload an output belongs to.
-///
-/// The schema is shared with the asset server ([`OutputMarker`]).
-type SourceMarker = OutputMarker<Format>;
-
-const SOURCE_MARKER: &str = "source.json";
-
 /// Runs until SIGTERM / Ctrl+C. The first signal stops taking tasks and lets
 /// running ones finish; a second one cancels them.
-pub async fn run<P: PubSub>(mut pubsub: P, settings: Settings) -> Result<()> {
+pub async fn run<P: PubSub>(pubsub: P, settings: Settings) -> Result<()> {
+    run_until(pubsub, settings, shutdown_signal).await
+}
+
+/// [`run`], stopped by `signal` instead of SIGTERM / Ctrl+C: its first
+/// future stops taking tasks, its second cancels the running ones.
+pub async fn run_until<P, S, F>(mut pubsub: P, settings: Settings, signal: S) -> Result<()>
+where
+    P: PubSub,
+    S: Fn() -> F,
+    F: Future<Output = ()>,
+{
     let worker = WorkerInfo {
         id: settings.worker_id.clone(),
         pid: std::process::id(),
@@ -114,7 +161,7 @@ pub async fn run<P: PubSub>(mut pubsub: P, settings: Settings) -> Result<()> {
         running_ids: Default::default(),
     });
     let mut running = JoinSet::new();
-    let mut shutdown = pin!(shutdown_signal());
+    let mut shutdown = pin!(signal());
 
     loop {
         // Only take a task when a slot is free, so tasks this worker can't
@@ -147,7 +194,7 @@ pub async fn run<P: PubSub>(mut pubsub: P, settings: Settings) -> Result<()> {
         );
         tokio::select! {
             _ = drain(&mut running) => {}
-            _ = shutdown_signal() => {
+            _ = signal() => {
                 warn!("cancelling running tasks");
                 ctx.cancel.store(true, Ordering::Relaxed);
                 drain(&mut running).await;
@@ -179,8 +226,28 @@ async fn shutdown_signal() {
     let _ = ctrl_c.await;
 }
 
-/// Probes the input, then runs its formats one after another. Holds one slot
-/// (`_permit`) for the whole task.
+/// How a task ended other than with its output complete.
+enum Ended {
+    Failed {
+        reason: String,
+        format: Option<&'static str>,
+    },
+    /// Shutdown cancelled it: no `failed`; the asset server restarts it once
+    /// this worker's registration is gone.
+    Cancelled,
+}
+
+impl Ended {
+    fn failed(reason: impl Into<String>) -> Self {
+        Ended::Failed {
+            reason: reason.into(),
+            format: None,
+        }
+    }
+}
+
+/// One task, holding one slot (`_permit`) throughout: `accepted`, the
+/// transcode, then `completed` or `failed`.
 async fn handle_task<P: Publisher + Clone>(
     task: Task,
     _permit: OwnedSemaphorePermit,
@@ -188,15 +255,33 @@ async fn handle_task<P: Publisher + Clone>(
     ctx: Arc<Context>,
 ) {
     let s = &ctx.settings;
+    let job = |event| JobMessage {
+        task: task.id.clone(),
+        worker: s.worker_id.clone(),
+        input: task.input.clone(),
+        time_ms: now_ms(),
+        event,
+    };
     let status = |event| StatusMessage::new(&s.worker_id, &task.id, event);
     let publish = |message: StatusMessage| {
         let publisher = publisher.clone();
         async move {
             if let Err(e) = publisher.publish(&message).await {
-                error!(error = format!("{e:#}"), "could not publish status");
+                debug!(error = format!("{e:#}"), "could not publish status");
             }
         }
     };
+
+    // No message, no work.
+    if let Err(e) = publisher.publish_job(&job(JobEvent::Accepted)).await {
+        error!(
+            input = %task.input,
+            error = format!("{e:#}"),
+            "accepted not confirmed: not starting, the upload stays unacknowledged"
+        );
+        task.ack.disarm();
+        return;
+    }
     let started = Instant::now();
     info!(input = %task.input, "task accepted");
     publish(status(StatusEvent::Accepted)).await;
@@ -210,34 +295,70 @@ async fn handle_task<P: Publisher + Clone>(
             id_lock.lock_owned().await
         }
     };
-    let formats = task.formats.clone().unwrap_or_else(|| s.formats.clone());
-    let marker_key = format!("{}/{SOURCE_MARKER}", task.id);
 
-    // Unchanged re-upload (same eTag, same formats): nothing to do.
-    if let (
-        Output::Bucket(uploads),
-        Some(storage),
-        Input::Object {
-            bucket,
-            key,
-            etag: Some(etag),
-        },
-    ) = (&s.output, &s.storage, &task.input)
-    {
-        match storage.get_small(uploads.bucket(), &marker_key).await {
-            Ok(Some(json)) => match serde_json::from_slice::<SourceMarker>(&json) {
-                Ok(m) if m.describes(bucket, key, etag, &formats) => {
-                    info!(%etag, "unchanged since the last transcode, skipped");
-                    consume_input(&task, s).await;
-                    return publish(status(StatusEvent::Skipped)).await;
-                }
-                Ok(_) => info!("new version of this video: replacing the earlier output"),
-                Err(e) => warn!(error = %e, "ignoring unreadable {SOURCE_MARKER}"),
-            },
-            Ok(None) => {}
-            Err(e) => warn!(error = format!("{e:#}"), "cannot read {SOURCE_MARKER}"),
+    match transcode(&task, &publish, &status, &ctx).await {
+        Ok(manifests) => {
+            if let Err(e) = publisher
+                .publish_job(&job(JobEvent::Completed { manifests }))
+                .await
+            {
+                error!(
+                    error = format!("{e:#}"),
+                    "completed not confirmed: the input stays, the upload stays unacknowledged"
+                );
+                task.ack.disarm();
+                return;
+            }
+            consume_input(&task, s).await;
+            info!(
+                took_s = format!("{:.1}", started.elapsed().as_secs_f64()),
+                output = %s.output.dir_for(&task.id).display(),
+                "task completed"
+            );
+            publish(status(StatusEvent::Completed)).await;
+        }
+        Err(Ended::Failed { reason, format }) => {
+            warn!(%reason, "task failed");
+            let mut m = status(StatusEvent::Failed);
+            m.format = format;
+            m.error = Some(reason.clone());
+            publish(m).await;
+            if let Err(e) = publisher
+                .publish_job(&job(JobEvent::Failed { error: reason }))
+                .await
+            {
+                error!(
+                    error = format!("{e:#}"),
+                    "failed not confirmed: the upload stays unacknowledged"
+                );
+                task.ack.disarm();
+            }
+        }
+        Err(Ended::Cancelled) => {
+            warn!("task cancelled: the upload stays unacknowledged");
+            task.ack.disarm();
+            let mut m = status(StatusEvent::Failed);
+            m.error = Some("cancelled".into());
+            publish(m).await;
         }
     }
+}
+
+/// Probes the input, then runs its formats one after another. Returns the
+/// manifest keys once every format is complete.
+async fn transcode<Pub, Fut, St>(
+    task: &Task,
+    publish: &Pub,
+    status: &St,
+    ctx: &Context,
+) -> Result<ManifestKeys, Ended>
+where
+    Pub: Fn(StatusMessage) -> Fut,
+    Fut: Future<Output = ()>,
+    St: Fn(StatusEvent) -> StatusMessage,
+{
+    let s = &ctx.settings;
+    let formats = task.formats.clone().unwrap_or_else(|| s.formats.clone());
 
     // What ffmpeg opens. For an object: a presigned URL, so ffmpeg streams the
     // video straight from the storage; nothing is downloaded first.
@@ -245,15 +366,14 @@ async fn handle_task<P: Publisher + Clone>(
         Input::File(path) => path.display().to_string(),
         Input::Object { bucket, key, .. } => {
             let Some(storage) = &s.storage else {
-                let reason = "the input is in a bucket, but no S3 storage is configured".into();
-                return fail(&publish, status(StatusEvent::Failed), reason).await;
+                return Err(Ended::failed(
+                    "the input is in a bucket, but no S3 storage is configured",
+                ));
             };
-            match storage.read_url(bucket, key).await {
-                Ok(url) => url,
-                Err(e) => {
-                    return fail(&publish, status(StatusEvent::Failed), format!("{e:#}")).await;
-                }
-            }
+            storage
+                .read_url(bucket, key)
+                .await
+                .map_err(|e| Ended::failed(format!("{e:#}")))?
         }
     };
 
@@ -262,12 +382,14 @@ async fn handle_task<P: Publisher + Clone>(
         Input::File(_) => None,
     };
     let (probe_input, probe_etag) = (input.clone(), input_etag.clone());
-    let probed =
-        tokio::task::spawn_blocking(move || probe::probe(&probe_input, probe_etag.as_deref()));
+    let ffprobe = s.tools.ffprobe.clone();
+    let probed = tokio::task::spawn_blocking(move || {
+        probe::probe_with(&ffprobe, &probe_input, probe_etag.as_deref())
+    });
     let source = match probed.await {
         Ok(Ok(source)) => source,
-        Ok(Err(e)) => return fail(&publish, status(StatusEvent::Failed), format!("{e:#}")).await,
-        Err(e) => return fail(&publish, status(StatusEvent::Failed), e.to_string()).await,
+        Ok(Err(e)) => return Err(Ended::failed(format!("{e:#}"))),
+        Err(e) => return Err(Ended::failed(e.to_string())),
     };
     info!(
         width = source.width,
@@ -280,26 +402,22 @@ async fn handle_task<P: Publisher + Clone>(
 
     let video = Video {
         input,
-        input_etag: input_etag.clone(),
+        input_etag,
         name: task.id.clone(),
         out_dir: s.output.dir_for(&task.id),
         source: Ok(source.clone()),
     };
     let jobs = ffmpeg::build_jobs(0, &video, &source, &s.config, &formats);
-
-    // From here on the earlier output is replaced: it no longer matches the marker.
-    if let (Output::Bucket(uploads), Some(storage)) = (&s.output, &s.storage)
-        && let Err(e) = storage.delete(uploads.bucket(), &marker_key).await
-    {
-        return fail(&publish, status(StatusEvent::Failed), format!("{e:#}")).await;
-    }
+    let mut manifests = ManifestKeys::default();
 
     for (index, job) in jobs.iter().enumerate() {
         let label = job.format.label();
+        let failed = |reason: String| Ended::Failed {
+            reason,
+            format: Some(label),
+        };
         if ctx.cancel.load(Ordering::Relaxed) {
-            let mut m = status(StatusEvent::Failed);
-            m.format = Some(label);
-            return fail(&publish, m, "cancelled before starting".into()).await;
+            return Err(Ended::Cancelled);
         }
         // In a bucket, remove an earlier run's output first (on disk the runner does it).
         let prefix = format!("{}/{}", task.id, job.format.dir_name());
@@ -307,11 +425,7 @@ async fn handle_task<P: Publisher + Clone>(
             match storage.delete_prefix(uploads.bucket(), &prefix).await {
                 Ok(0) => {}
                 Ok(n) => info!(format = label, deleted = n, "removed earlier output"),
-                Err(e) => {
-                    let mut m = status(StatusEvent::Failed);
-                    m.format = Some(label);
-                    return fail(&publish, m, format!("{e:#}")).await;
-                }
+                Err(e) => return Err(failed(format!("{e:#}"))),
             }
             uploads.take_stats(&prefix);
         }
@@ -320,15 +434,30 @@ async fn handle_task<P: Publisher + Clone>(
         m.format = Some(label);
         publish(m).await;
 
-        // Run ffmpeg while turning its events into logs and status messages.
+        // Run ffmpeg while turning its events into logs and status messages,
+        // and stop it (the hang watchdog) if it makes no progress for
+        // `stall_timeout`: dropping `run` kills ffmpeg.
         let job_started = Instant::now();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut run = pin!(runner::run_job(index, job, &tx, &ctx.cancel, true));
+        let mut run = pin!(runner::run_job(
+            &s.tools.ffmpeg,
+            index,
+            job,
+            &tx,
+            &ctx.cancel,
+            true
+        ));
         let mut tail = VecDeque::with_capacity(STDERR_TAIL);
         let mut next_quarter = 25.0;
+        let mut last_seconds = 0.0;
+        let mut watchdog = pin!(tokio::time::sleep(s.stall_timeout));
         let outcome = loop {
             tokio::select! {
                 outcome = &mut run => break outcome,
+                () = &mut watchdog => break Outcome::Failed(format!(
+                    "no progress from ffmpeg for {} s",
+                    s.stall_timeout.as_secs_f64()
+                )),
                 Some(event) = rx.recv() => match event {
                     Event::Log { line, .. } => {
                         debug!(target: "ffmpeg", format = label, "{line}");
@@ -338,6 +467,10 @@ async fn handle_task<P: Publisher + Clone>(
                         tail.push_back(line);
                     }
                     Event::Progress { seconds, speed, .. } => {
+                        if seconds > last_seconds {
+                            last_seconds = seconds;
+                            watchdog.as_mut().reset(tokio::time::Instant::now() + s.stall_timeout);
+                        }
                         let percent = if source.duration > 0.0 {
                             (seconds / source.duration * 100.0).clamp(0.0, 100.0)
                         } else {
@@ -389,6 +522,11 @@ async fn handle_task<P: Publisher + Clone>(
                 m.format = Some(label);
                 m.manifest = Some(job.manifest.display().to_string());
                 publish(m).await;
+                let key = manifest_key(&task.id, job.format, &job.manifest);
+                match job.format {
+                    Format::Hls => manifests.hls = Some(key),
+                    Format::Dash => manifests.dash = Some(key),
+                }
             }
             Outcome::Failed(reason) => {
                 // The last ffmpeg lines usually say why; include them once, here.
@@ -398,59 +536,25 @@ async fn handle_task<P: Publisher + Clone>(
                 m.format = Some(label);
                 m.error = Some(reason.clone());
                 publish(m).await;
-                let mut m = status(StatusEvent::Failed);
-                m.format = Some(label);
-                return fail(&publish, m, reason).await;
+                return Err(failed(reason));
             }
-            Outcome::Cancelled => {
-                let mut m = status(StatusEvent::Failed);
-                m.format = Some(label);
-                return fail(&publish, m, "cancelled".into()).await;
-            }
+            Outcome::Cancelled => return Err(Ended::Cancelled),
         }
     }
-
-    if let (
-        Output::Bucket(uploads),
-        Some(storage),
-        Input::Object {
-            bucket,
-            key,
-            etag: Some(etag),
-        },
-    ) = (&s.output, &s.storage, &task.input)
-    {
-        let marker = SourceMarker {
-            input: SourceObject {
-                bucket: bucket.clone(),
-                key: key.clone(),
-            },
-            etag: etag.clone(),
-            formats,
-            completed_ms: now_ms(),
-            worker: s.worker_id.clone(),
-        };
-        let json = serde_json::to_vec_pretty(&marker).unwrap_or_default();
-        if let Err(e) = storage
-            .put(uploads.bucket(), &marker_key, json.into())
-            .await
-        {
-            // The output is complete; only the next identical upload won't be skipped.
-            warn!(error = format!("{e:#}"), "cannot write {SOURCE_MARKER}");
-        }
-    }
-    consume_input(&task, s).await;
-    info!(
-        took_s = format!("{:.1}", started.elapsed().as_secs_f64()),
-        output = %video.out_dir.display(),
-        "task completed"
-    );
-    publish(status(StatusEvent::Completed)).await;
+    Ok(manifests)
 }
 
-/// After a completed or skipped task: delete the input object, but only the
-/// version that was transcoded. A failed task keeps its input for a retry;
-/// files on disk are never deleted.
+/// `<task id>/hls/master.m3u8`: the manifest's key in the output bucket (or
+/// its path below the output folder).
+fn manifest_key(task_id: &str, format: Format, manifest: &OutDir) -> String {
+    let shown = manifest.display();
+    let file = shown.rsplit('/').next().unwrap_or(&shown);
+    format!("{task_id}/{}/{file}", format.dir_name())
+}
+
+/// After a completed task: delete the input object, but only the version
+/// that was transcoded. A failed task keeps its input for a restart; files
+/// on disk are never deleted.
 async fn consume_input(task: &Task, s: &Settings) {
     if s.keep_input {
         return;
@@ -473,16 +577,6 @@ async fn consume_input(task: &Task, s: &Settings) {
     }
 }
 
-async fn fail<F, Fut>(publish: &F, mut message: StatusMessage, reason: String)
-where
-    F: Fn(StatusMessage) -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    warn!(%reason, "task failed");
-    message.error = Some(reason);
-    publish(message).await;
-}
-
 /// `<hostname>-<pid>`. Inside a container the hostname is the container ID.
 pub fn default_worker_id() -> String {
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
@@ -496,62 +590,370 @@ pub fn default_worker_id() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    //! The service through `run_until`, with a PubSub, object storage and
+    //! ffmpeg/ffprobe stand-ins: what it publishes, acknowledges, runs and
+    //! deletes.
 
-    fn marker(bucket: &str, key: &str, etag: &str) -> SourceMarker {
-        SourceMarker {
-            input: SourceObject {
-                bucket: bucket.into(),
-                key: key.into(),
-            },
-            etag: etag.into(),
-            formats: vec![Format::Hls, Format::Dash],
-            completed_ms: 1793128170038,
-            worker: "worker-1".into(),
+    use super::*;
+    use std::collections::HashSet;
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    use tokio::sync::Notify;
+
+    use crate::pubsub::Ack;
+
+    const KEY: &str = "movies/The Matrix (1999)/matrix.mkv";
+
+    /// Which job events the broker confirms.
+    #[derive(Clone, Default)]
+    struct Broker {
+        refuse: Arc<Mutex<HashSet<&'static str>>>,
+        jobs: Arc<Mutex<Vec<JobMessage>>>,
+        /// What storage had deleted when each job event was published.
+        deleted_at_publish: Arc<Mutex<Vec<usize>>>,
+        storage: Arc<FakeStorage>,
+    }
+
+    impl Broker {
+        fn refuse(&self, event: &'static str) {
+            self.refuse.lock().unwrap().insert(event);
+        }
+
+        fn events(&self) -> Vec<String> {
+            let jobs = self.jobs.lock().unwrap();
+            jobs.iter().map(|j| event_name(&j.event).into()).collect()
         }
     }
 
-    #[test]
-    fn marker_records_the_input_as_bucket_and_key() {
-        let json = serde_json::to_value(marker("ingest", "movies/a (2001)/a.mkv", "e1")).unwrap();
+    fn event_name(event: &JobEvent) -> &'static str {
+        match event {
+            JobEvent::Accepted => "accepted",
+            JobEvent::Completed { .. } => "completed",
+            JobEvent::Failed { .. } => "failed",
+        }
+    }
+
+    impl Publisher for Broker {
+        async fn publish(&self, _: &StatusMessage) -> Result<()> {
+            Ok(())
+        }
+
+        async fn publish_job(&self, message: &JobMessage) -> Result<()> {
+            let name = event_name(&message.event);
+            if self.refuse.lock().unwrap().contains(name) {
+                anyhow::bail!("no confirmation");
+            }
+            self.deleted_at_publish
+                .lock()
+                .unwrap()
+                .push(self.storage.deleted.lock().unwrap().len());
+            self.jobs.lock().unwrap().push(message.clone());
+            Ok(())
+        }
+    }
+
+    /// Hands out the given tasks, then tells the service to stop.
+    struct FakePubSub {
+        tasks: Vec<Task>,
+        broker: Broker,
+        drained: Arc<Notify>,
+    }
+
+    impl PubSub for FakePubSub {
+        type Publisher = Broker;
+
+        async fn register(&mut self, _: &WorkerInfo) -> Result<()> {
+            Ok(())
+        }
+
+        async fn next_task(&mut self) -> Result<Task> {
+            match self.tasks.pop() {
+                Some(task) => Ok(task),
+                None => {
+                    self.drained.notify_one();
+                    std::future::pending().await
+                }
+            }
+        }
+
+        fn publisher(&self) -> Broker {
+            self.broker.clone()
+        }
+
+        async fn unregister(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeStorage {
+        /// What `read_url` answers: a local file.
+        url: Mutex<String>,
+        deleted: Mutex<Vec<(String, String, String)>>,
+    }
+
+    impl ObjectStorage for FakeStorage {
+        fn read_url<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<String>> {
+            Box::pin(async { Ok(self.url.lock().unwrap().clone()) })
+        }
+
+        fn delete_prefix<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<usize>> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn delete_if_unchanged<'a>(
+            &'a self,
+            bucket: &'a str,
+            key: &'a str,
+            etag: &'a str,
+        ) -> BoxFuture<'a, Result<Removal>> {
+            let entry = (bucket.to_string(), key.to_string(), etag.to_string());
+            self.deleted.lock().unwrap().push(entry);
+            Box::pin(async { Ok(Removal::Deleted) })
+        }
+    }
+
+    /// A folder with ffmpeg and ffprobe stand-ins, an input file, the output
+    /// folder and a log of ffmpeg runs.
+    struct Bench {
+        dir: std::path::PathBuf,
+        broker: Broker,
+        acks: Arc<AtomicUsize>,
+    }
+
+    /// ffmpeg that reports progress and succeeds.
+    const WORKING_FFMPEG: &str =
+        "printf 'out_time_us=1000000\\nprogress=continue\\nout_time_us=2000000\\nprogress=end\\n'";
+    /// ffmpeg that hangs without a word.
+    const HANGING_FFMPEG: &str = "exec sleep 30";
+
+    impl Bench {
+        fn new(ffmpeg: &str) -> Bench {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "transcoder-service-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("out")).unwrap();
+            let runs = dir.join("ffmpeg-runs");
+            script(
+                &dir.join("ffmpeg"),
+                &format!("echo run >> '{}'\n{ffmpeg}", runs.display()),
+            );
+            script(
+                &dir.join("ffprobe"),
+                r#"echo '{"format":{"duration":"2.0"},"streams":[{"codec_type":"video","codec_name":"h264","width":640,"height":360,"avg_frame_rate":"25/1"}]}'"#,
+            );
+            std::fs::write(dir.join("input.mkv"), b"video").unwrap();
+            let storage = Arc::new(FakeStorage::default());
+            *storage.url.lock().unwrap() = dir.join("input.mkv").display().to_string();
+            Bench {
+                dir,
+                broker: Broker {
+                    storage,
+                    ..Broker::default()
+                },
+                acks: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        fn task(&self) -> Task {
+            let acks = self.acks.clone();
+            Task {
+                id: dodoglass_ids::task_id_from_key(KEY),
+                input: Input::Object {
+                    bucket: "ingest".into(),
+                    key: KEY.into(),
+                    etag: Some("e1".into()),
+                },
+                formats: None,
+                ack: Ack::new(move || {
+                    acks.fetch_add(1, Ordering::Relaxed);
+                }),
+            }
+        }
+
+        /// Runs the service until `task` is handled and it has stopped.
+        async fn run(&self, task: Task, stall_timeout: Duration) {
+            let drained = Arc::new(Notify::new());
+            let pubsub = FakePubSub {
+                tasks: vec![task],
+                broker: self.broker.clone(),
+                drained: drained.clone(),
+            };
+            let settings = Settings {
+                worker_id: "worker-1".into(),
+                config: Config::load(None).unwrap(),
+                output: Output::Local(self.dir.join("out")),
+                storage: Some(self.broker.storage.clone()),
+                formats: vec![Format::Hls, Format::Dash],
+                slots: 1,
+                keep_input: false,
+                stall_timeout,
+                tools: Tools {
+                    ffmpeg: self.dir.join("ffmpeg").display().to_string(),
+                    ffprobe: self.dir.join("ffprobe").display().to_string(),
+                },
+            };
+            let first = std::sync::atomic::AtomicBool::new(true);
+            let signal = || {
+                let drained = drained.clone();
+                let first = first.swap(false, Ordering::Relaxed);
+                async move {
+                    if first {
+                        drained.notified().await
+                    } else {
+                        std::future::pending().await
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), run_until(pubsub, settings, signal))
+                .await
+                .expect("the service stops")
+                .unwrap();
+        }
+
+        fn ffmpeg_runs(&self) -> usize {
+            std::fs::read_to_string(self.dir.join("ffmpeg-runs"))
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        }
+
+        fn acked(&self) -> bool {
+            self.acks.load(Ordering::Relaxed) > 0
+        }
+
+        fn deleted(&self) -> Vec<(String, String, String)> {
+            self.broker.storage.deleted.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    const MINUTES: Duration = Duration::from_secs(300);
+
+    #[tokio::test]
+    async fn a_task_publishes_accepted_then_completed_and_then_removes_its_input() {
+        let bench = Bench::new(WORKING_FFMPEG);
+
+        bench.run(bench.task(), MINUTES).await;
+
+        assert_eq!(bench.broker.events(), ["accepted", "completed"]);
+        let jobs = bench.broker.jobs.lock().unwrap().clone();
+        let id = dodoglass_ids::task_id_from_key(KEY);
+        assert_eq!(jobs[0].task, id);
+        assert_eq!(jobs[0].worker, "worker-1");
         assert_eq!(
-            json["input"],
-            serde_json::json!({"bucket": "ingest", "key": "movies/a (2001)/a.mkv"})
+            jobs[1].event,
+            JobEvent::Completed {
+                manifests: ManifestKeys {
+                    hls: Some(format!("{id}/hls/master.m3u8")),
+                    dash: Some(format!("{id}/dash/manifest.mpd")),
+                }
+            }
         );
+        assert_eq!(bench.ffmpeg_runs(), 2);
+        assert_eq!(
+            bench.deleted(),
+            [("ingest".into(), KEY.into(), "e1".into())]
+        );
+        assert!(bench.acked());
     }
 
-    #[test]
-    fn marker_from_json_skips_the_same_version() {
-        let json = br#"{"input": {"bucket": "ingest", "key": "a.mkv"}, "etag": "e1",
-            "formats": ["hls", "dash"], "completed_ms": 1, "worker": "w"}"#;
-        let m: SourceMarker = serde_json::from_slice(json).unwrap();
-        let formats = [Format::Hls, Format::Dash];
-        assert!(m.describes("ingest", "a.mkv", "e1", &formats));
+    #[tokio::test]
+    async fn the_input_is_deleted_only_after_completed_is_confirmed() {
+        let bench = Bench::new(WORKING_FFMPEG);
+
+        bench.run(bench.task(), MINUTES).await;
+
+        // Nothing was deleted yet when `completed` went out.
+        assert_eq!(*bench.broker.deleted_at_publish.lock().unwrap(), [0, 0]);
+        assert_eq!(bench.deleted().len(), 1);
     }
 
-    #[test]
-    fn marker_does_not_skip_another_version_input_or_formats() {
-        let m = marker("ingest", "a.mkv", "e1");
-        let both = [Format::Hls, Format::Dash];
-        assert!(!m.describes("ingest", "a.mkv", "e2", &both));
-        assert!(!m.describes("ingest", "a.mp4", "e1", &both));
-        assert!(!m.describes("other", "a.mkv", "e1", &both));
-        assert!(!m.describes("ingest", "a.mkv", "e1", &[Format::Hls]));
+    #[tokio::test]
+    async fn an_unconfirmed_accepted_runs_nothing_and_leaves_the_upload_unacknowledged() {
+        let bench = Bench::new(WORKING_FFMPEG);
+        bench.broker.refuse("accepted");
+
+        bench.run(bench.task(), MINUTES).await;
+
+        assert_eq!(bench.ffmpeg_runs(), 0);
+        assert!(!bench.acked());
+        assert!(bench.deleted().is_empty());
+        assert!(bench.broker.events().is_empty());
     }
 
-    #[test]
-    fn marker_skips_the_other_unicode_spelling_of_the_same_key() {
-        // Same id (ADR 0004), so the same video: an NFD re-upload of an NFC
-        // key is skipped like any unchanged re-upload.
-        let m = marker("ingest", "movies/Am\u{e9}lie (2001)/a.mkv", "e1");
-        let both = [Format::Hls, Format::Dash];
-        assert!(m.describes("ingest", "movies/Ame\u{301}lie (2001)/a.mkv", "e1", &both));
+    #[tokio::test]
+    async fn an_unconfirmed_completed_keeps_the_input_and_leaves_the_upload_unacknowledged() {
+        let bench = Bench::new(WORKING_FFMPEG);
+        bench.broker.refuse("completed");
+
+        bench.run(bench.task(), MINUTES).await;
+
+        assert_eq!(bench.ffmpeg_runs(), 2);
+        assert!(bench.deleted().is_empty());
+        assert!(!bench.acked());
     }
 
-    #[test]
-    fn marker_with_a_display_string_input_is_unreadable() {
-        let old = br#"{"input": "s3://ingest/a.mkv", "etag": "e1",
-            "formats": ["hls"], "completed_ms": 1, "worker": "w"}"#;
-        assert!(serde_json::from_slice::<SourceMarker>(old).is_err());
+    #[tokio::test]
+    async fn an_ffmpeg_without_progress_is_stopped_and_the_task_fails() {
+        let bench = Bench::new(HANGING_FFMPEG);
+
+        bench.run(bench.task(), Duration::from_millis(300)).await;
+
+        assert_eq!(bench.broker.events(), ["accepted", "failed"]);
+        let jobs = bench.broker.jobs.lock().unwrap().clone();
+        let JobEvent::Failed { error } = &jobs[1].event else {
+            panic!("not failed: {:?}", jobs[1].event);
+        };
+        assert!(error.contains("no progress"), "{error}");
+        assert_eq!(bench.ffmpeg_runs(), 1, "stops at the first format");
+        assert!(bench.deleted().is_empty(), "the input stays for a restart");
+        assert!(bench.acked());
+    }
+
+    #[tokio::test]
+    async fn no_source_json_is_written() {
+        let bench = Bench::new(WORKING_FFMPEG);
+
+        bench.run(bench.task(), MINUTES).await;
+
+        let id = dodoglass_ids::task_id_from_key(KEY);
+        let out = bench.dir.join("out").join(&id);
+        assert!(
+            out.join("hls").is_dir(),
+            "the stand-in ran in {}",
+            out.display()
+        );
+        assert!(!out.join("source.json").exists());
+    }
+
+    #[tokio::test]
+    async fn an_identical_re_upload_is_transcoded_again() {
+        let bench = Bench::new(WORKING_FFMPEG);
+
+        bench.run(bench.task(), MINUTES).await;
+        bench.run(bench.task(), MINUTES).await;
+
+        assert_eq!(bench.ffmpeg_runs(), 4);
+        assert_eq!(
+            bench.broker.events(),
+            ["accepted", "completed", "accepted", "completed"]
+        );
     }
 }

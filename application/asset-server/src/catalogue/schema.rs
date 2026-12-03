@@ -178,3 +178,19 @@ diesel::allow_tables_to_appear_in_same_query!(episode, episode_metadata);
 diesel::allow_tables_to_appear_in_same_query!(media_file, show_metadata);
 diesel::allow_tables_to_appear_in_same_query!(media_file, season_metadata);
 diesel::allow_tables_to_appear_in_same_query!(media_file, episode_metadata);
+
+diesel::table! {
+    transcode_job (id) {
+        id -> Text,
+        bucket -> Text,
+        source_key -> Text,
+        etag -> Nullable<Text>,
+        state -> Text,
+        worker -> Nullable<Text>,
+        attempt -> Integer,
+        restarts -> Integer,
+        last_error -> Nullable<Text>,
+        created_ms -> BigInt,
+        updated_ms -> BigInt,
+    }
+}

@@ -14,15 +14,23 @@ use axum::Router;
 use axum::extract::FromRef;
 
 use crate::catalogue::Catalogue;
+use crate::jobs::Jobs;
 use crate::matcher::Matcher;
 
 pub use error::ApiError;
 
-/// What handlers can take as `State<Catalogue>` or `State<Matcher>`.
+/// What handlers can take as `State<Catalogue>`, `State<Matcher>` or `State<Jobs>`.
 #[derive(Clone)]
 pub struct ApiState {
     pub catalogue: Catalogue,
     pub matcher: Matcher,
+    pub jobs: Jobs,
+}
+
+impl FromRef<ApiState> for Jobs {
+    fn from_ref(state: &ApiState) -> Self {
+        state.jobs.clone()
+    }
 }
 
 impl FromRef<ApiState> for Catalogue {

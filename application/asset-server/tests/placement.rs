@@ -1,7 +1,6 @@
-//! How a Media file gets into the catalogue (ADR 0006): RustFS publishes every
-//! new output marker (`<id>/source.json`) in `final` on `dodoglass/final`, and
-//! the asset server places the Media file as Ready straight away. The
-//! reconcile stays as the safety net for lost events (ADR 0001).
+//! How a Media file gets into the catalogue (ADR 0008): when its Transcode
+//! job is Done (`completed` on `dodoglass/jobs`), it is placed as Ready from
+//! its upload path (ADR 0003). The reconcile never places anything.
 
 mod common;
 
@@ -13,7 +12,7 @@ const MATRIX: &str = "movies/The Matrix (1999)/matrix.mkv";
 const MATRIX_ID: &str = "movies_The_Matrix__1999__matrix-48c3476c";
 
 #[tokio::test]
-async fn a_marker_event_for_a_movie_path_lists_the_movie_with_a_ready_media_file() {
+async fn a_completed_job_for_a_movie_path_lists_the_movie_with_a_ready_media_file() {
     let app = TestApp::start().await;
 
     app.finish_transcode(MATRIX).await;
@@ -41,7 +40,7 @@ async fn a_marker_event_for_a_movie_path_lists_the_movie_with_a_ready_media_file
 }
 
 #[tokio::test]
-async fn a_marker_event_for_an_episode_path_lists_its_show_season_and_episode() {
+async fn a_completed_job_for_an_episode_path_lists_its_show_season_and_episode() {
     let app = TestApp::start().await;
 
     app.finish_transcode("shows/Breaking Bad (2008)/Season 01/S01E02.mkv")
@@ -61,7 +60,7 @@ async fn a_marker_event_for_an_episode_path_lists_its_show_season_and_episode() 
 }
 
 #[tokio::test]
-async fn a_marker_event_for_a_path_that_does_not_fit_makes_a_ready_unassigned_media_file() {
+async fn a_completed_job_for_a_path_that_does_not_fit_makes_a_ready_unassigned_media_file() {
     let app = TestApp::start().await;
 
     app.finish_transcode("misc/clip.mp4").await;
@@ -72,59 +71,33 @@ async fn a_marker_event_for_a_path_that_does_not_fit_makes_a_ready_unassigned_me
 }
 
 #[tokio::test]
-async fn the_same_marker_event_delivered_twice_changes_nothing_the_second_time() {
+async fn an_output_in_final_without_a_completed_job_is_never_placed() {
     let app = TestApp::start().await;
-    app.finish_transcode(MATRIX).await;
-    let once = app.get_json("/movies").await;
-
-    app.send_marker_event(common::final_event(&[&marker_key()]))
-        .await;
-
-    assert_eq!(app.get_json("/movies").await, once);
-    assert_eq!(app.get_json(&status_uri()).await["state"], "ready");
-}
-
-#[tokio::test]
-async fn without_any_event_the_reconcile_still_places_the_media_file() {
-    let app = TestApp::start().await;
-    app.finish_transcode_without_event(MATRIX).await;
-    assert_eq!(app.get_json("/movies").await, json!([]));
+    app.upload(MATRIX).await;
+    app.accept(MATRIX, common::WORKER).await;
+    for file in ["hls/master.m3u8", "dash/manifest.mpd"] {
+        app.put(&app.buckets.final_, &format!("{MATRIX_ID}/{file}"), b"m")
+            .await;
+    }
 
     app.reconcile().await;
-
-    assert_eq!(app.get_json("/movies").await[0]["name"], "The Matrix");
-}
-
-#[tokio::test]
-async fn events_for_other_objects_in_final_change_nothing() {
-    let app = TestApp::start().await;
-    app.finish_transcode_without_event(MATRIX).await;
-
-    app.send_marker_event(common::final_event(&[
-        &format!("{MATRIX_ID}/hls/master.m3u8"),
-        &format!("{MATRIX_ID}/hls/source.json"),
-    ]))
-    .await;
-    app.send_marker_event(b"not an S3 event".to_vec()).await;
+    let app = app.restart().await;
 
     assert_eq!(app.get_json("/movies").await, json!([]));
 }
 
 #[tokio::test]
-async fn an_unreadable_marker_is_acknowledged_and_places_nothing() {
+async fn a_completed_job_whose_task_id_does_not_fit_its_key_places_nothing() {
     let app = TestApp::start().await;
-    app.put(&app.buckets.final_, &marker_key(), b"{").await;
+    app.upload(MATRIX).await;
+    let mut completed = app.job_event(
+        MATRIX,
+        common::WORKER,
+        json!({"event": "completed", "manifests": {"hls": "copied-folder/hls/master.m3u8"}}),
+    );
+    completed["task"] = json!("copied-folder");
 
-    app.send_marker_event(common::final_event(&[&marker_key()]))
-        .await;
+    app.send_job_event(completed).await;
 
     assert_eq!(app.get_json("/movies").await, json!([]));
-}
-
-fn marker_key() -> String {
-    format!("{MATRIX_ID}/source.json")
-}
-
-fn status_uri() -> String {
-    format!("/admin/media-files/{MATRIX_ID}")
 }

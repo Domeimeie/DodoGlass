@@ -49,7 +49,7 @@ impl RatingView {
 
 /// Epoch milliseconds as RFC 3339 in UTC, to the second:
 /// `2026-11-17T00:00:00Z`.
-fn timestamp(ms: i64) -> String {
+pub(super) fn timestamp(ms: i64) -> String {
     let at = UNIX_EPOCH + Duration::from_millis(u64::try_from(ms).unwrap_or(0));
     humantime::format_rfc3339_seconds(at).to_string()
 }

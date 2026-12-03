@@ -1,6 +1,6 @@
-//! The MQTT (version 5) connection under the marker events
-//! ([`super::mqtt_markers`]): connecting, subscribing again after every
-//! reconnect, and handing each message on.
+//! The MQTT (version 5) connection under the broker port
+//! ([`super::mqtt_broker`]): connecting with a persistent session,
+//! subscribing again after every reconnect, and handing each message on.
 
 use std::time::Duration;
 
@@ -14,29 +14,34 @@ use tracing::{info, warn};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
-/// A connected client with the subscription it keeps.
+/// A connected client with the subscriptions it keeps.
 pub(super) struct Subscribed {
     pub client: AsyncClient,
     eventloop: EventLoop,
-    subscription: String,
+    subscriptions: Vec<String>,
 }
 
-/// Connects to `broker` (failing if it does not answer within 10 s) with a
-/// clean session, and subscribes to `subscription`. `manual_acks`: messages
+/// Connects to `broker` (failing if it does not answer within 10 s) and
+/// subscribes to `subscriptions`. The session is persistent: the broker keeps
+/// it, with the messages that arrive meanwhile, for `session_expiry` after a
+/// disconnect, so `client_id` must stay the same across restarts. Messages
 /// are acknowledged by the caller, not on arrival.
 pub(super) async fn connect(
     broker: &str,
     client_id: &str,
-    subscription: String,
+    subscriptions: Vec<String>,
     request_capacity: usize,
-    manual_acks: bool,
+    session_expiry: Duration,
 ) -> Result<Subscribed> {
     let (host, port) = parse_broker(broker)?;
     let mut options = MqttOptions::new(client_id, host, port);
     options
         .set_keep_alive(Duration::from_secs(30))
-        .set_clean_start(true)
-        .set_manual_acks(manual_acks);
+        .set_clean_start(false)
+        .set_session_expiry_interval(Some(
+            u32::try_from(session_expiry.as_secs()).unwrap_or(u32::MAX),
+        ))
+        .set_manual_acks(true);
     let (client, mut eventloop) = AsyncClient::new(options, request_capacity);
 
     let connected = async {
@@ -52,18 +57,18 @@ pub(super) async fn connect(
         .await
         .map_err(|_| anyhow!("no answer from the MQTT broker {broker} within 10 s"))?
         .with_context(|| format!("cannot connect to the MQTT broker {broker}"))?;
-    subscribe(&client, &subscription);
-    info!(%broker, %subscription, "connected to MQTT broker");
+    subscribe(&client, &subscriptions);
+    info!(%broker, ?subscriptions, "connected to MQTT broker");
     Ok(Subscribed {
         client,
         eventloop,
-        subscription,
+        subscriptions,
     })
 }
 
 impl Subscribed {
     /// Keeps the connection up: reconnects after an error, subscribes again
-    /// after each reconnect (a clean session forgets the subscription) and
+    /// after each reconnect (in case the session expired meanwhile) and
     /// calls `reconnected`, and hands each message to `received` until it
     /// returns `false` (its listener stopped).
     pub async fn run(
@@ -74,9 +79,9 @@ impl Subscribed {
         loop {
             match self.eventloop.poll().await {
                 Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                    info!(subscription = %self.subscription, "reconnected to MQTT broker");
+                    info!("reconnected to MQTT broker");
                     reconnected();
-                    subscribe(&self.client, &self.subscription);
+                    subscribe(&self.client, &self.subscriptions);
                 }
                 Ok(Event::Incoming(Packet::Publish(publish))) => {
                     if !received(publish) {
@@ -86,7 +91,7 @@ impl Subscribed {
                 Ok(Event::Outgoing(Outgoing::Disconnect)) => break,
                 Ok(_) => {}
                 Err(e) => {
-                    warn!(subscription = %self.subscription, error = %e, "MQTT connection lost, reconnecting");
+                    warn!(error = %e, "MQTT connection lost, reconnecting");
                     tokio::time::sleep(RECONNECT_DELAY).await;
                 }
             }
@@ -96,9 +101,11 @@ impl Subscribed {
 
 /// Non-blocking on purpose: this runs inside the loop that drains rumqttc's
 /// request queue, so waiting for space could deadlock.
-fn subscribe(client: &AsyncClient, subscription: &str) {
-    if let Err(e) = client.try_subscribe(subscription, QoS::AtLeastOnce) {
-        warn!(%subscription, error = %e, "could not subscribe");
+fn subscribe(client: &AsyncClient, subscriptions: &[String]) {
+    for subscription in subscriptions {
+        if let Err(e) = client.try_subscribe(subscription, QoS::AtLeastOnce) {
+            warn!(%subscription, error = %e, "could not subscribe");
+        }
     }
 }
 

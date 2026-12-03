@@ -11,14 +11,15 @@ use tracing::error;
 
 use crate::catalogue::Catalogue;
 use crate::db::Db;
+use crate::jobs::Jobs;
 use crate::matcher::Matcher;
+use crate::ports::broker::{BrokerMessages, TranscodeTasks};
 use crate::ports::clock::Clock;
-use crate::ports::marker_events::MarkerEvents;
 use crate::ports::storage::Buckets;
 use crate::ports::tmdb::Tmdb;
 use crate::queue::{self, Limited, Limiter, Queue, Urgency, Worker};
 use crate::reconcile::Reconciler;
-use crate::{http, markers};
+use crate::{http, jobs};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -50,6 +51,7 @@ pub struct App {
     db: Db,
     catalogue: Catalogue,
     reconciler: Reconciler,
+    jobs: Jobs,
     /// The admin's lookups: ahead of the queue at the limiter.
     admin_matcher: Matcher,
     worker: Worker,
@@ -58,22 +60,26 @@ pub struct App {
 
 impl App {
     /// Opens the database (running migrations), then reconciles once, so
-    /// that transcodes finished while the asset server was down are found,
-    /// and fills the TMDB queue with everything due.
+    /// that outputs gone (or back) while the asset server was down are
+    /// noticed, and fills the TMDB queue with everything due. Restarts of
+    /// Transcode jobs go to `tasks`.
     pub async fn start(
         config: Config,
         buckets: Buckets,
         clock: Arc<dyn Clock>,
         tmdb: Arc<dyn Tmdb>,
+        tasks: Arc<dyn TranscodeTasks>,
     ) -> Result<App> {
         let database = config.database.clone();
         let db = tokio::task::spawn_blocking(move || Db::open(&database)).await??;
         let catalogue = Catalogue::new(db.clone(), clock.clone(), buckets.final_.clone());
         let queue = Queue::new();
-        let reconciler = Reconciler::new(
+        let reconciler = Reconciler::new(catalogue.clone(), buckets.final_, &config.final_bucket);
+        let jobs = Jobs::new(
             catalogue.clone(),
             queue.clone(),
-            buckets.final_,
+            buckets.ingest,
+            tasks,
             &config.final_bucket,
         );
         let limiter = Arc::new(Limiter::new(
@@ -103,6 +109,7 @@ impl App {
             db,
             catalogue,
             reconciler,
+            jobs,
             admin_matcher,
             worker,
             assets: buckets.assets,
@@ -116,6 +123,7 @@ impl App {
         let state = http::ApiState {
             catalogue: self.catalogue.clone(),
             matcher: self.admin_matcher.clone(),
+            jobs: self.jobs.clone(),
         };
         http::router(state).merge(http::images::router(self.assets.clone()))
     }
@@ -156,9 +164,10 @@ impl App {
         self.reconciler.run_once().await
     }
 
-    /// Handles marker events from `events` until it closes.
-    pub fn spawn_marker_listener(&self, events: impl MarkerEvents) -> JoinHandle<()> {
-        tokio::spawn(markers::run(events, self.reconciler.clone()))
+    /// Handles the broker's messages (uploads, job events, workers) from
+    /// `messages` until it closes.
+    pub fn spawn_job_listener(&self, messages: impl BrokerMessages) -> JoinHandle<()> {
+        tokio::spawn(jobs::run(messages, self.jobs.clone()))
     }
 
     /// Reconciles every `interval` (the first pass after one interval:

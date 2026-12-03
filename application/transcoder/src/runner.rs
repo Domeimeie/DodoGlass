@@ -67,7 +67,7 @@ pub async fn run_all(jobs: Vec<Job>, parallel: usize, tx: Sender<Event>, cancel:
         let (tx, cancel) = (tx.clone(), cancel.clone());
         tasks.spawn(async move {
             let _permit = permit;
-            let outcome = run_job(index, &job, &tx, &cancel, false).await;
+            let outcome = run_job("ffmpeg", index, &job, &tx, &cancel, false).await;
             let _ = tx.send(Event::JobFinished {
                 job: index,
                 outcome,
@@ -79,13 +79,14 @@ pub async fn run_all(jobs: Vec<Job>, parallel: usize, tx: Sender<Event>, cancel:
     let _ = tx.send(Event::AllDone);
 }
 
-/// Runs one job: starts ffmpeg, forwards its progress and log lines as events,
+/// Runs one job: starts ffmpeg (`program`), forwards its progress and log lines as events,
 /// and kills it when `cancel` is set.
 ///
 /// With `own_process_group`, ffmpeg does not receive the terminal's Ctrl+C. The
 /// service needs that: it finishes running jobs on the first Ctrl+C instead of
 /// losing them. The interactive modes rely on Ctrl+C reaching ffmpeg directly.
 pub async fn run_job(
+    program: &str,
     index: usize,
     job: &Job,
     tx: &Sender<Event>,
@@ -105,7 +106,7 @@ pub async fn run_job(
         line: format!("$ {}", job.command_line()),
     });
 
-    let mut command = Command::new("ffmpeg");
+    let mut command = Command::new(program);
     #[cfg(unix)]
     if own_process_group {
         command.process_group(0);

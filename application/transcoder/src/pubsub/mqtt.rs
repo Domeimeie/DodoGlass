@@ -1,10 +1,15 @@
 //! PubSub over MQTT (version 5). Tasks are the bucket events RustFS publishes
-//! when a video is uploaded; status goes to a status topic.
+//! when a video is uploaded, and the restarts the asset server publishes; job
+//! events go to the jobs topic (confirmed, see `confirmed.rs`), status to a
+//! status topic (best-effort).
 //!
 //! ```text
-//! $share/<group>/<topic>      ← subscribed: S3 events, each delivered to ONE worker of the group
-//! <status topic>              ← every status message, JSON
-//! <workers topic>/<worker>    ← retained registration; cleared on exit, by the broker on a crash
+//! $share/<group>/<topic>            ← subscribed: S3 events, each delivered to ONE worker of the group
+//! $share/<group>/<transcode topic>  ← subscribed: restarts {bucket, key, etag}, the same way
+//! <jobs topic>                      ← accepted, completed, failed (own connection, confirmed)
+//! <status topic>                    ← every status message, JSON
+//! <workers topic>/<worker>          ← retained registration; cleared on exit, by the broker
+//!                                     (last will) on a crash: the asset server restarts its jobs
 //! ```
 //!
 //! How it fits the pull-style service (`service.rs` takes a slot, then asks for a task):
@@ -32,8 +37,12 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use dodoglass_ids::ObjectVersion;
+
+use super::confirmed::ConfirmedPublisher;
 use super::{
-    Ack, Input, PubSub, Publisher, StatusEvent, StatusMessage, Task, WorkerInfo, s3_event,
+    Ack, Input, JobMessage, PubSub, Publisher, StatusEvent, StatusMessage, Task, WorkerInfo,
+    s3_event,
 };
 
 /// Requests rumqttc buffers between the client handles and the event loop.
@@ -47,6 +56,10 @@ pub struct MqttSettings {
     pub broker: String,
     /// Topic the bucket events arrive on, e.g. `dodoglass/ingest`.
     pub topic: String,
+    /// Topic restarts arrive on, e.g. `dodoglass/transcode`.
+    pub transcode_topic: String,
+    /// Topic job events go to, e.g. `dodoglass/jobs`.
+    pub jobs_topic: String,
     /// Shared-subscription group: workers in the same group split the events.
     pub group: String,
     pub status_topic: String,
@@ -66,12 +79,15 @@ pub struct MqttPubSub {
     connection: Arc<AtomicU64>,
     stopping: Arc<AtomicBool>,
     background: Option<JoinHandle<()>>,
+    jobs: Arc<ConfirmedPublisher>,
 }
 
 #[derive(Clone)]
 pub struct MqttPublisher {
     client: AsyncClient,
     topic: String,
+    jobs: Arc<ConfirmedPublisher>,
+    jobs_topic: String,
 }
 
 impl MqttPubSub {
@@ -79,6 +95,11 @@ impl MqttPubSub {
     /// not to send more unfinished ones than that.
     pub fn new(settings: MqttSettings, worker: &str, slots: usize) -> Result<Self> {
         let (host, port) = parse_broker(&settings.broker)?;
+        let jobs = Arc::new(ConfirmedPublisher::new(
+            host.clone(),
+            port,
+            format!("{worker}-jobs"),
+        ));
         let mut options = MqttOptions::new(worker, host, port);
         options
             .set_keep_alive(Duration::from_secs(30))
@@ -86,7 +107,9 @@ impl MqttPubSub {
             .set_manual_acks(true)
             .set_receive_maximum(Some(u16::try_from(slots).unwrap_or(u16::MAX).max(1)))
             // If the worker dies without unregistering, the broker clears its
-            // registration by publishing this empty retained message.
+            // registration by publishing this empty retained message. The
+            // topic names the worker as `accepted` does, so the asset
+            // server restarts the jobs that were running on it.
             .set_last_will(LastWill::new(
                 worker_topic(&settings, worker),
                 Vec::new(),
@@ -106,6 +129,7 @@ impl MqttPubSub {
             connection: Arc::new(AtomicU64::new(0)),
             stopping: Arc::new(AtomicBool::new(false)),
             background: None,
+            jobs,
         })
     }
 }
@@ -147,7 +171,7 @@ impl PubSub for MqttPubSub {
         self.background = Some(tokio::spawn(background.run(eventloop)));
         info!(
             broker = %broker,
-            subscription = %shared_topic(&self.settings),
+            subscriptions = ?subscriptions(&self.settings),
             "connected to MQTT broker"
         );
         Ok(())
@@ -164,6 +188,8 @@ impl PubSub for MqttPubSub {
         MqttPublisher {
             client: self.client.clone(),
             topic: self.settings.status_topic.clone(),
+            jobs: self.jobs.clone(),
+            jobs_topic: self.settings.jobs_topic.clone(),
         }
     }
 
@@ -201,6 +227,12 @@ impl Publisher for MqttPublisher {
                 serde_json::to_vec(message)?,
             )
             .context("status message not sent (MQTT queue full or connection closed)")
+    }
+
+    async fn publish_job(&self, message: &JobMessage) -> Result<()> {
+        self.jobs
+            .publish(&self.jobs_topic, serde_json::to_vec(message)?)
+            .await
     }
 }
 
@@ -243,11 +275,10 @@ impl Background {
     /// Non-blocking (`try_`) on purpose: this runs inside the loop that
     /// drains rumqttc's request queue, so waiting for space could deadlock.
     fn subscribe_and_announce(&self) {
-        if let Err(e) = self
-            .client
-            .try_subscribe(shared_topic(&self.settings), QoS::AtLeastOnce)
-        {
-            warn!(error = %e, "could not subscribe");
+        for subscription in subscriptions(&self.settings) {
+            if let Err(e) = self.client.try_subscribe(&subscription, QoS::AtLeastOnce) {
+                warn!(%subscription, error = %e, "could not subscribe");
+            }
         }
         let _ = self.client.try_publish(
             worker_topic(&self.settings, &self.worker),
@@ -257,9 +288,25 @@ impl Background {
         );
     }
 
-    /// One MQTT message: an S3 event with one or more records.
+    /// One MQTT message: an S3 event with one or more records, or a restart
+    /// (one object) from the transcode topic.
     fn on_message(&self, publish: Publish) {
-        let objects = match s3_event::objects(&publish.payload) {
+        let is_restart = publish.topic == self.settings.transcode_topic.as_bytes();
+        let objects = if is_restart {
+            serde_json::from_slice::<ObjectVersion>(&publish.payload)
+                .map(|o| {
+                    vec![s3_event::Object {
+                        bucket: o.bucket,
+                        key: o.key,
+                        etag: o.etag,
+                        size: 0,
+                    }]
+                })
+                .map_err(|e| format!("not a transcode task: {e}"))
+        } else {
+            s3_event::objects(&publish.payload)
+        };
+        let objects = match objects {
             Ok(objects) => objects,
             Err(reason) => {
                 warn!(%reason, "rejected MQTT message");
@@ -328,8 +375,10 @@ impl Background {
     }
 }
 
-fn shared_topic(settings: &MqttSettings) -> String {
-    format!("$share/{}/{}", settings.group, settings.topic)
+/// The upload events and the restarts, each shared by the group.
+fn subscriptions(settings: &MqttSettings) -> [String; 2] {
+    [&settings.topic, &settings.transcode_topic]
+        .map(|topic| format!("$share/{}/{topic}", settings.group))
 }
 
 fn worker_topic(settings: &MqttSettings, worker: &str) -> String {
@@ -360,6 +409,92 @@ fn parse_broker(url: &str) -> Result<(String, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A background handler with a client that is never connected, and the
+    /// receiving end of its task channel.
+    fn background() -> (Background, mpsc::UnboundedReceiver<Task>, EventLoop) {
+        let settings = MqttSettings {
+            broker: "mqtt://localhost:1883".into(),
+            topic: "dodoglass/ingest".into(),
+            transcode_topic: "dodoglass/transcode".into(),
+            jobs_topic: "dodoglass/jobs".into(),
+            group: "transcoders".into(),
+            status_topic: "dodoglass/status".into(),
+            workers_topic: "dodoglass/workers".into(),
+        };
+        let (client, eventloop) = AsyncClient::new(MqttOptions::new("test", "localhost", 1883), 16);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let background = Background {
+            settings,
+            worker: "worker-1".into(),
+            registration: Vec::new(),
+            client,
+            tasks: tx,
+            connection: Arc::new(AtomicU64::new(1)),
+            stopping: Arc::new(AtomicBool::new(false)),
+        };
+        (background, rx, eventloop)
+    }
+
+    fn input(key: &str, etag: &str) -> Input {
+        Input::Object {
+            bucket: "ingest".into(),
+            key: key.into(),
+            etag: Some(etag.into()),
+        }
+    }
+
+    #[test]
+    fn a_task_from_the_transcode_topic_is_handled_like_an_upload() {
+        let (background, mut tasks, _eventloop) = background();
+        let upload = include_bytes!("../../tests/fixtures/rustfs-event.json");
+        background.on_message(Publish::new(
+            "dodoglass/ingest",
+            QoS::AtLeastOnce,
+            upload.to_vec(),
+            None,
+        ));
+        let restart = br#"{"bucket":"ingest","key":"sample.mp4","etag":"748965504cce42abd1c302a2971f98c7-2"}"#;
+        background.on_message(Publish::new(
+            "dodoglass/transcode",
+            QoS::AtLeastOnce,
+            restart.to_vec(),
+            None,
+        ));
+
+        let (from_upload, from_restart) = (tasks.try_recv().unwrap(), tasks.try_recv().unwrap());
+        for task in [&from_upload, &from_restart] {
+            assert_eq!(task.id, "sample-de8f39c7");
+            assert_eq!(
+                task.input,
+                input("sample.mp4", "748965504cce42abd1c302a2971f98c7-2")
+            );
+        }
+    }
+
+    #[test]
+    fn a_transcode_task_that_is_not_one_is_rejected() {
+        let (background, mut tasks, _eventloop) = background();
+        background.on_message(Publish::new(
+            "dodoglass/transcode",
+            QoS::AtLeastOnce,
+            b"{}".to_vec(),
+            None,
+        ));
+        assert!(tasks.try_recv().is_err());
+    }
+
+    #[test]
+    fn subscribes_to_uploads_and_restarts_in_its_group() {
+        let (background, _, _eventloop) = background();
+        assert_eq!(
+            subscriptions(&background.settings),
+            [
+                "$share/transcoders/dodoglass/ingest",
+                "$share/transcoders/dodoglass/transcode"
+            ]
+        );
+    }
 
     #[test]
     fn parses_broker_addresses() {

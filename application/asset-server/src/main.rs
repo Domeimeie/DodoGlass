@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use asset_server::app::{App, Config};
 use asset_server::ports::clock::SystemClock;
-use asset_server::ports::mqtt_markers::{MqttMarkerEvents, MqttSettings};
+use asset_server::ports::mqtt_broker::{MqttBroker, MqttSettings};
 use asset_server::ports::storage::{Buckets, S3Settings};
 use asset_server::ports::tmdb::{NoTmdb, Tmdb, TmdbClient, TmdbSettings};
 use clap::{Parser, ValueEnum};
@@ -31,21 +31,52 @@ struct Cli {
     #[arg(long, env = "ASSETS_HTTP_ADDR", default_value = "127.0.0.1:8090")]
     http_addr: SocketAddr,
 
-    /// MQTT broker the events of new output markers in `final` arrive through
+    /// MQTT broker uploads, job events and worker registrations arrive through
     #[arg(long, env = "ASSETS_MQTT_URL", default_value = "mqtt://localhost:1883")]
     mqtt_url: String,
 
-    /// Topic RustFS publishes new output markers (`<id>/source.json`) in `final` on
-    #[arg(long, env = "ASSETS_MQTT_TOPIC", default_value = "dodoglass/final")]
-    mqtt_topic: String,
+    /// Topic RustFS publishes uploads to `ingest` on
+    #[arg(
+        long,
+        env = "ASSETS_MQTT_INGEST_TOPIC",
+        default_value = "dodoglass/ingest"
+    )]
+    mqtt_ingest_topic: String,
+
+    /// Topic transcoders publish job events (accepted, completed, failed) on
+    #[arg(long, env = "ASSETS_MQTT_JOBS_TOPIC", default_value = "dodoglass/jobs")]
+    mqtt_jobs_topic: String,
+
+    /// Transcoders register below this topic; an empty message there means one is gone
+    #[arg(
+        long,
+        env = "ASSETS_MQTT_WORKERS_TOPIC",
+        default_value = "dodoglass/workers"
+    )]
+    mqtt_workers_topic: String,
+
+    /// Topic restarts of Transcode jobs are published on
+    #[arg(
+        long,
+        env = "ASSETS_MQTT_TRANSCODE_TOPIC",
+        default_value = "dodoglass/transcode"
+    )]
+    mqtt_transcode_topic: String,
 
     /// Shared-subscription group of the asset server
     #[arg(long, env = "ASSETS_MQTT_GROUP", default_value = "assets")]
     mqtt_group: String,
 
-    /// MQTT client id [default: assets-<hostname>-<pid>]
+    /// MQTT client id; it names the persistent session, so keep it the same across
+    /// restarts [default: assets-<hostname>]
     #[arg(long, env = "ASSETS_MQTT_CLIENT_ID")]
     mqtt_client_id: Option<String>,
+
+    /// How long the broker keeps the asset server's session, and the job messages for it,
+    /// while it is down, e.g. 1d, 12h
+    #[arg(long, env = "ASSETS_MQTT_SESSION_EXPIRY", default_value = "1d",
+          value_parser = positive_duration)]
+    mqtt_session_expiry: Duration,
 
     /// S3 endpoint, e.g. http://localhost:9000
     #[arg(long, env = "ASSETS_S3_ENDPOINT")]
@@ -63,6 +94,10 @@ struct Cli {
     #[arg(long, env = "ASSETS_S3_REGION", default_value = "us-east-1")]
     s3_region: String,
 
+    /// Bucket uploads land in; read only, to check an upload is there before a restart
+    #[arg(long, env = "ASSETS_INGEST_BUCKET", default_value = "ingest")]
+    ingest_bucket: String,
+
     /// Bucket the transcoder writes its outputs to
     #[arg(long, env = "ASSETS_FINAL_BUCKET", default_value = "final")]
     final_bucket: String,
@@ -71,7 +106,7 @@ struct Cli {
     #[arg(long, env = "ASSETS_ASSETS_BUCKET", default_value = "assets")]
     assets_bucket: String,
 
-    /// Seconds between two reconciles against the output markers in the final bucket
+    /// Seconds between two reconciles: checks the outputs of Media files are still in the final bucket
     #[arg(long, env = "ASSETS_RECONCILE_INTERVAL", default_value_t = 300,
           value_parser = clap::value_parser!(u64).range(1..))]
     reconcile_interval: u64,
@@ -156,6 +191,7 @@ async fn run(cli: Cli) -> Result<()> {
             secret_key: cli.s3_secret_key,
             region: cli.s3_region,
         },
+        &cli.ingest_bucket,
         &cli.final_bucket,
         &cli.assets_bucket,
     )?;
@@ -173,18 +209,28 @@ async fn run(cli: Cli) -> Result<()> {
         Some(key) => Arc::new(TmdbClient::new(TmdbSettings::new(key, &cli.tmdb_language))?),
         None => Arc::new(NoTmdb),
     };
-    let app = App::start(config, buckets, Arc::new(SystemClock), tmdb).await?;
-    info!(database = %cli.database, "catalogue open, startup reconcile done");
-
     let client_id = cli.mqtt_client_id.unwrap_or_else(default_client_id);
-    let events = MqttMarkerEvents::connect(MqttSettings {
+    let (messages, tasks) = MqttBroker::connect(MqttSettings {
         broker: cli.mqtt_url,
-        topic: cli.mqtt_topic,
+        ingest_topic: cli.mqtt_ingest_topic,
+        jobs_topic: cli.mqtt_jobs_topic,
+        workers_topic: cli.mqtt_workers_topic,
+        transcode_topic: cli.mqtt_transcode_topic,
         group: cli.mqtt_group,
         client_id,
+        session_expiry: cli.mqtt_session_expiry,
     })
     .await?;
-    app.spawn_marker_listener(events);
+    let app = App::start(
+        config,
+        buckets,
+        Arc::new(SystemClock),
+        tmdb,
+        Arc::new(tasks),
+    )
+    .await?;
+    info!(database = %cli.database, "catalogue open, startup reconcile done");
+    app.spawn_job_listener(messages);
     app.spawn_periodic_reconcile(Duration::from_secs(cli.reconcile_interval));
     if cli.tmdb_api_key.is_some() {
         app.spawn_tmdb_worker();
@@ -212,7 +258,8 @@ async fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-/// `assets-<hostname>-<pid>`: MQTT client ids must be unique per connection.
+/// `assets-<hostname>`: unique per connection, and the same after a restart,
+/// so the broker's session (and the messages it kept) is picked up again.
 fn default_client_id() -> String {
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()
@@ -220,7 +267,7 @@ fn default_client_id() -> String {
         .map(|h| h.trim().to_string())
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| "host".into());
-    format!("assets-{host}-{}", std::process::id())
+    format!("assets-{host}")
 }
 
 fn init_logging(format: LogFormat) {
@@ -328,6 +375,16 @@ mod tests {
             args.extend(bad);
             assert!(Cli::try_parse_from(args).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_mqtt_session_is_kept_a_day_by_default() {
+        assert_eq!(
+            env_and_default("mqtt_session_expiry"),
+            ("ASSETS_MQTT_SESSION_EXPIRY".into(), "1d".into())
+        );
+        let cli = Cli::try_parse_from(REQUIRED).unwrap();
+        assert_eq!(cli.mqtt_session_expiry, Duration::from_secs(86_400));
     }
 
     #[test]

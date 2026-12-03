@@ -1,7 +1,6 @@
-//! The Media file lifecycle: Ready from its output marker, Missing while the
-//! marker is gone, and outputs found by the reconcile alone (ADR 0001: the
-//! output marker decides Ready; ADR 0006: only finished output is in the
-//! catalogue).
+//! The Media file lifecycle: Ready once its Transcode job is Done, Missing
+//! while the reconcile finds its manifests gone from `final`, Ready again once
+//! they are back (ADR 0008).
 //!
 //! Missing Media files are not in the read API; their state is read from
 //! `GET /admin/media-files/<id>`.
@@ -76,14 +75,29 @@ async fn a_re_upload_is_missing_while_transcoded_and_keeps_its_label() {
 }
 
 #[tokio::test]
-async fn a_marker_event_after_the_marker_is_gone_again_makes_it_missing_not_ready() {
+async fn a_missing_media_file_is_ready_again_once_its_output_is_back() {
     let app = TestApp::start().await;
     app.finish_transcode(MATRIX).await;
-    app.start_retranscode(MATRIX).await;
+    app.lose_output(MATRIX).await;
+    assert_eq!(app.get_json(&status_uri()).await["state"], "missing");
 
-    // The event of the old marker, delivered late (at least once).
-    app.send_marker_event(common::final_event(&[&format!("{MATRIX_ID}/source.json")]))
+    for file in ["hls/master.m3u8", "dash/manifest.mpd"] {
+        app.put(&app.buckets.final_, &format!("{MATRIX_ID}/{file}"), b"m")
+            .await;
+    }
+    app.reconcile().await;
+
+    assert_eq!(app.get_json(&status_uri()).await["state"], "ready");
+}
+
+#[tokio::test]
+async fn one_manifest_gone_is_enough_for_missing() {
+    let app = TestApp::start().await;
+    app.finish_transcode(MATRIX).await;
+
+    app.delete_prefix(&app.buckets.final_, &format!("{MATRIX_ID}/dash/"))
         .await;
+    app.reconcile().await;
 
     assert_eq!(app.get_json(&status_uri()).await["state"], "missing");
 }
@@ -99,72 +113,6 @@ async fn a_missing_media_file_is_never_deleted() {
     let app = app.restart().await;
 
     assert_eq!(app.get_json(&status_uri()).await["state"], "missing");
-}
-
-// --- outputs found by the reconcile -----------------------------------------
-
-#[tokio::test]
-async fn an_output_whose_event_was_lost_is_placed_as_ready_by_the_reconcile() {
-    let app = TestApp::start().await;
-
-    app.finish_transcode_without_event(MATRIX).await;
-    app.reconcile().await;
-
-    assert_eq!(
-        app.get_json("/movies").await,
-        json!([{
-            "id": 1,
-            "name": "The Matrix",
-            "year": 1999,
-            "rating": null,
-            "votes": null,
-            "rating_updated_at": null,
-            "media_files": [{
-                "id": MATRIX_ID,
-                "label": "matrix",
-                "default": true,
-                "manifests": {
-                    "hls": format!("final/{MATRIX_ID}/hls/master.m3u8"),
-                    "dash": format!("final/{MATRIX_ID}/dash/manifest.mpd"),
-                },
-            }],
-        }])
-    );
-}
-
-#[tokio::test]
-async fn an_episode_output_whose_event_was_lost_is_placed_in_its_show() {
-    let app = TestApp::start().await;
-
-    app.finish_transcode_without_event("shows/Breaking Bad (2008)/Season 01/S01E02.mkv")
-        .await;
-    app.reconcile().await;
-
-    assert_eq!(app.get_json("/shows").await[0]["name"], "Breaking Bad");
-}
-
-#[tokio::test]
-async fn a_folder_whose_marker_names_the_key_of_another_folder_is_not_placed() {
-    let app = TestApp::start().await;
-    let marker = json!({
-        "input": { "bucket": "ingest", "key": MATRIX },
-        "etag": "e1",
-        "formats": ["hls"],
-        "completed_ms": 1,
-        "worker": "w",
-    });
-    app.put(
-        &app.buckets.final_,
-        "copied-folder/source.json",
-        marker.to_string().as_bytes(),
-    )
-    .await;
-
-    app.reconcile().await;
-    app.send_marker_event(common::final_event(&["copied-folder/source.json"]))
-        .await;
-
-    assert_eq!(app.get_json("/movies").await, json!([]));
 }
 
 #[tokio::test]

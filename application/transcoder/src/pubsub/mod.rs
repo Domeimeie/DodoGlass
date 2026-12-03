@@ -1,7 +1,9 @@
-//! The messaging interface of the service: where tasks come from and where
-//! status goes. `mock.rs` implements it with plain files, `mqtt.rs` with an
+//! The messaging interface of the service: where tasks come from, where job
+//! events go (reliably: the broker confirms them) and where status goes
+//! (best-effort). `mock.rs` implements it with plain files, `mqtt.rs` with an
 //! MQTT broker that receives bucket events from RustFS.
 
+mod confirmed;
 pub mod mock;
 pub mod mqtt;
 pub mod s3_event;
@@ -21,6 +23,14 @@ use crate::ffmpeg::Format;
 pub const TASK_CHANNEL: &str = "transcode.tasks";
 /// Channel the service publishes status messages to.
 pub const STATUS_CHANNEL: &str = "transcode.status";
+/// Channel the service publishes job events to.
+pub const JOBS_CHANNEL: &str = "transcode.jobs";
+
+pub use dodoglass_ids::{JobEvent, ManifestKeys, VIDEO_EXTENSIONS, is_video_name};
+
+/// One message on the jobs channel (`dodoglass/jobs`), schema shared with
+/// the asset server.
+pub type JobMessage = dodoglass_ids::JobMessage<Input>;
 
 /// A transcoding task, as published by whoever wants a video transcoded.
 ///
@@ -45,7 +55,7 @@ pub struct Task {
 }
 
 /// Where the video is.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Input {
     /// A file, as seen by the service (inside a container: a mounted path).
@@ -57,8 +67,8 @@ pub enum Input {
         key: String,
         /// The version to read (from the bucket event). ffmpeg reads with
         /// `If-Match`, so a file replaced mid-transcode fails cleanly instead
-        /// of mixing two versions. Also used to skip unchanged re-uploads.
-        #[serde(default)]
+        /// of mixing two versions, and only this version is deleted after.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         etag: Option<String>,
     },
 }
@@ -70,15 +80,6 @@ impl fmt::Display for Input {
             Input::Object { bucket, key, .. } => write!(f, "s3://{bucket}/{key}"),
         }
     }
-}
-
-/// The video file types the transcoder accepts.
-pub const VIDEO_EXTENSIONS: [&str; 3] = ["mp4", "mov", "mkv"];
-
-/// Whether a file or object name ends in one of [`VIDEO_EXTENSIONS`] (any case).
-pub fn is_video_name(name: &str) -> bool {
-    name.rsplit_once('.')
-        .is_some_and(|(_, ext)| VIDEO_EXTENSIONS.iter().any(|v| ext.eq_ignore_ascii_case(v)))
 }
 
 /// Runs a function once, when the last clone of this handle is dropped. The
@@ -96,6 +97,16 @@ impl Ack {
         Ack(Some(Arc::new(AckOnDrop(Mutex::new(Some(Box::new(
             on_last_drop,
         )))))))
+    }
+
+    /// The message is never acknowledged, so the broker hands it out again
+    /// (to any worker) once this connection's session ends.
+    pub fn disarm(&self) {
+        if let Some(inner) = &self.0
+            && let Ok(mut f) = inner.0.lock()
+        {
+            f.take();
+        }
     }
 }
 
@@ -170,8 +181,6 @@ pub enum StatusEvent {
     JobFailed,
     /// Every job of the task succeeded.
     Completed,
-    /// The same version of this video was already transcoded; nothing to do.
-    Skipped,
     /// The task did not complete (unreadable input, failed or cancelled job).
     Failed,
 }
@@ -222,9 +231,12 @@ pub trait PubSub {
     async fn unregister(&mut self) -> Result<()>;
 }
 
-/// Publishes status messages.
+/// Publishes status messages and job events.
 pub trait Publisher {
+    /// Best-effort: never waits for the broker.
     fn publish(&self, message: &StatusMessage) -> impl Future<Output = Result<()>> + Send;
+    /// Reliable: returns `Ok` only once the broker confirmed the message.
+    fn publish_job(&self, message: &JobMessage) -> impl Future<Output = Result<()>> + Send;
 }
 
 pub fn now_ms() -> u64 {
@@ -238,15 +250,6 @@ pub fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[test]
-    fn video_names() {
-        assert!(is_video_name("a.mp4"));
-        assert!(is_video_name("dir/A.MOV"));
-        assert!(is_video_name("x.MkV"));
-        assert!(!is_video_name("notes.txt"));
-        assert!(!is_video_name("mp4"));
-    }
 
     #[test]
     fn input_is_a_path_or_an_object() {
@@ -278,5 +281,38 @@ mod tests {
         assert_eq!(count.load(Ordering::Relaxed), 0);
         drop(b);
         assert_eq!(count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_disarmed_ack_never_runs() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = count.clone();
+        let ack = Ack::new(move || {
+            c.fetch_add(1, Ordering::Relaxed);
+        });
+        ack.clone().disarm();
+        drop(ack);
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_job_message_names_the_input_object() {
+        let message = JobMessage {
+            task: "a-1".into(),
+            worker: "w".into(),
+            input: Input::Object {
+                bucket: "ingest".into(),
+                key: "a.mp4".into(),
+                etag: Some("e1".into()),
+            },
+            time_ms: 1,
+            event: JobEvent::Accepted,
+        };
+        let json = serde_json::to_value(&message).unwrap();
+        assert_eq!(
+            json["input"],
+            serde_json::json!({"bucket": "ingest", "key": "a.mp4", "etag": "e1"})
+        );
+        assert_eq!(json["event"], "accepted");
     }
 }

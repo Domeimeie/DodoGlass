@@ -1,5 +1,6 @@
 //! Access to S3-compatible object storage (RustFS): presigned read URLs for
-//! ffmpeg, uploads of finished files, and removing old output.
+//! ffmpeg, uploads of finished files, and removing old output and inputs.
+//! The service reaches it through [`ObjectStorage`](crate::service::ObjectStorage).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -8,6 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::path::Path;
 use object_store::signer::{Method, Signer};
@@ -118,19 +120,6 @@ impl Storage {
         Ok(())
     }
 
-    /// Reads a small object completely; `None` if it does not exist.
-    pub async fn get_small(&self, bucket: &str, key: &str) -> Result<Option<Bytes>> {
-        match self.bucket(bucket)?.get(&object_path(key)?).await {
-            Ok(result) => {
-                Ok(Some(result.bytes().await.with_context(|| {
-                    format!("cannot read s3://{bucket}/{key}")
-                })?))
-            }
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("cannot read s3://{bucket}/{key}")),
-        }
-    }
-
     /// Deleting something that does not exist counts as success.
     pub async fn delete(&self, bucket: &str, key: &str) -> Result<()> {
         match self.bucket(bucket)?.delete(&object_path(key)?).await {
@@ -213,6 +202,29 @@ pub fn content_type(key: &str) -> &'static str {
         Some("m4s") => "video/iso.segment",
         Some("mp4") => "video/mp4",
         _ => "application/octet-stream",
+    }
+}
+
+impl crate::service::ObjectStorage for Storage {
+    fn read_url<'a>(&'a self, bucket: &'a str, key: &'a str) -> BoxFuture<'a, Result<String>> {
+        Box::pin(Storage::read_url(self, bucket, key))
+    }
+
+    fn delete_prefix<'a>(
+        &'a self,
+        bucket: &'a str,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(Storage::delete_prefix(self, bucket, prefix))
+    }
+
+    fn delete_if_unchanged<'a>(
+        &'a self,
+        bucket: &'a str,
+        key: &'a str,
+        etag: &'a str,
+    ) -> BoxFuture<'a, Result<Removal>> {
+        Box::pin(Storage::delete_if_unchanged(self, bucket, key, etag))
     }
 }
 

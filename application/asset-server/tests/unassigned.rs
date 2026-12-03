@@ -46,16 +46,9 @@ async fn each_kind_of_upload_outside_the_layout_is_kept_with_its_reason() {
         "shows/Breaking Bad (2008)/Season 01/S02E01.mkv",
         "shows/Breaking Bad (2008)/Season 01/Pilot.mkv",
     ];
-    let mut markers = Vec::new();
     for key in keys {
-        app.finish_transcode_without_event(key).await;
-        markers.push(format!(
-            "{}/source.json",
-            dodoglass_ids::task_id_from_key(key)
-        ));
+        app.finish_transcode(key).await;
     }
-    let markers: Vec<&str> = markers.iter().map(String::as_str).collect();
-    app.send_marker_event(common::final_event(&markers)).await;
 
     let list = unassigned(&app).await;
     let reasons: Vec<(&str, &str)> = list
@@ -99,19 +92,6 @@ async fn a_missing_unassigned_media_file_is_listed_as_missing() {
     app.lose_output("misc/clip.mp4").await;
 
     assert_eq!(unassigned(&app).await[0]["state"], "missing");
-}
-
-#[tokio::test]
-async fn an_output_outside_the_layout_found_in_final_is_unassigned() {
-    let app = TestApp::start().await;
-
-    // The marker event was lost: only the reconcile finds the output.
-    app.finish_transcode_without_event("misc/clip.mp4").await;
-    app.reconcile().await;
-
-    let list = unassigned(&app).await;
-    assert_eq!(list[0]["path"], "misc/clip.mp4");
-    assert_eq!(list[0]["state"], "ready");
 }
 
 #[tokio::test]

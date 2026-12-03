@@ -1,7 +1,8 @@
 //! The Catalogue: Movies and Shows, their Media files, and the rules about them.
 //! Every change and every read of the catalogue goes through here; the HTTP
-//! layer, the marker listener and the reconciler stay thin.
+//! layer, the job listener and the reconciler stay thin.
 //!
+//! - [`jobs`]: Transcode jobs, from the upload until Done (ADR 0008);
 //! - [`placement`]: a finished upload becomes a Media file, placed from its
 //!   path (ADR 0003);
 //! - [`media_files`]: Media file states (Ready, Missing);
@@ -27,6 +28,7 @@
 mod admin;
 mod corrections;
 mod hidden;
+mod jobs;
 mod lookups;
 mod match_state;
 mod media_files;
@@ -49,6 +51,7 @@ use crate::ports::clock::Clock;
 pub use admin::{Change, Entry};
 pub use corrections::{Edited, MovieLookup, PartRefresh, ShowLookup};
 pub use hidden::{HiddenEntries, HiddenEpisode, HiddenSeason, HiddenTitle};
+pub use jobs::{AdminRestart, JobState, JobView, MAX_ATTEMPTS, RestartDue};
 pub use lookups::{EntryId, PendingLookup};
 pub use media_files::{Manifests, MediaFileState, MediaFileStatus, TrackedMediaFile};
 pub use metadata::{

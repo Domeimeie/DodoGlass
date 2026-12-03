@@ -47,10 +47,15 @@ struct Stream {
 /// the parts of the file it needs to read the headers; with `etag`, only from
 /// that version of the object.
 pub fn probe(input: &str, etag: Option<&str>) -> Result<SourceInfo> {
+    probe_with("ffprobe", input, etag)
+}
+
+/// [`probe`] with another ffprobe program (a stand-in in tests).
+pub fn probe_with(program: &str, input: &str, etag: Option<&str>) -> Result<SourceInfo> {
     if !is_url(input) && !Path::new(input).is_file() {
         bail!("input file {input} does not exist");
     }
-    let mut command = Command::new("ffprobe");
+    let mut command = Command::new(program);
     command.args([
         "-v",
         "error",

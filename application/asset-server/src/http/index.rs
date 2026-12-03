@@ -45,6 +45,15 @@ const ADMIN: &[(&str, &str)] = &[
         "/admin/hidden",
         "Hidden Movies, Shows, Seasons and Episodes, with the ids deleting them takes",
     ),
+    (
+        "/admin/jobs",
+        "Transcode jobs, the most recently changed first",
+    ),
+    (
+        "/admin/jobs?state=failed",
+        "jobs whose three attempts failed, waiting for an admin",
+    ),
+    ("/admin/jobs/{id}", "one Transcode job"),
 ];
 
 pub fn routes() -> Router<ApiState> {

@@ -106,6 +106,22 @@ struct Cli {
     )]
     mqtt_status_topic: String,
 
+    /// Topic restarts of Transcode jobs arrive on (shared by the group like the bucket events)
+    #[arg(
+        long,
+        env = "TRANSCODER_MQTT_TRANSCODE_TOPIC",
+        default_value = "dodoglass/transcode"
+    )]
+    mqtt_transcode_topic: String,
+
+    /// Topic job events (accepted, completed, failed) go to, each confirmed by the broker
+    #[arg(
+        long,
+        env = "TRANSCODER_MQTT_JOBS_TOPIC",
+        default_value = "dodoglass/jobs"
+    )]
+    mqtt_jobs_topic: String,
+
     /// Workers register (retained) below this topic
     #[arg(
         long,
@@ -139,10 +155,14 @@ struct Cli {
     #[arg(long, env = "TRANSCODER_OUTPUT_BUCKET", requires = "s3_endpoint")]
     output_bucket: Option<String>,
 
-    /// Keep input videos in their bucket after they were transcoded (or skipped as unchanged).
+    /// Keep input videos in their bucket after they were transcoded.
     /// Default: delete them, only the version that was transcoded
     #[arg(long, env = "TRANSCODER_KEEP_INPUT")]
     keep_input: bool,
+
+    /// Hang watchdog: seconds without progress from ffmpeg before a task is stopped as failed
+    #[arg(long, env = "TRANSCODER_STALL_TIMEOUT", default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
+    stall_timeout: u64,
 
     /// Name this worker registers with [default: <hostname>-<pid>]
     #[arg(long, env = "TRANSCODER_WORKER_ID")]
@@ -402,10 +422,12 @@ fn run_service(cli: Cli) -> Result<bool> {
             worker_id: worker_id.clone(),
             config,
             output,
-            storage,
+            storage: storage.map(|s| s as Arc<dyn service::ObjectStorage>),
             formats: cli.format.formats(),
             slots,
             keep_input: cli.keep_input,
+            stall_timeout: std::time::Duration::from_secs(cli.stall_timeout),
+            tools: service::Tools::default(),
         };
         match cli.pubsub {
             PubSubKind::Mock => {
@@ -416,6 +438,8 @@ fn run_service(cli: Cli) -> Result<bool> {
                 let mqtt = pubsub::mqtt::MqttSettings {
                     broker: cli.mqtt_url,
                     topic: cli.mqtt_topic,
+                    transcode_topic: cli.mqtt_transcode_topic,
+                    jobs_topic: cli.mqtt_jobs_topic,
                     group: cli.mqtt_group,
                     status_topic: cli.mqtt_status_topic,
                     workers_topic: cli.mqtt_workers_topic,

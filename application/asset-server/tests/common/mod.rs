@@ -2,9 +2,13 @@
 //! HTTP API. See "Writing a scenario test" in the README.
 //!
 //! The ports are replaced by in-memory versions:
-//! - marker events (RustFS's events for new output markers in `final`) come
-//!   from [`InMemoryMarkerEvents`], fed by [`TestApp::finish_transcode`];
-//! - the `final` and `assets` buckets are `object_store` in memory;
+//! - broker messages (uploads on `dodoglass/ingest`, job events on
+//!   `dodoglass/jobs`, worker registrations and last wills) come from
+//!   [`InMemoryBroker`], fed by [`TestApp::upload`], [`TestApp::accept`],
+//!   [`TestApp::complete`], [`TestApp::fail`], [`TestApp::worker_gone`];
+//! - restarts published on `dodoglass/transcode` are recorded
+//!   ([`TestApp::published_tasks`]);
+//! - the `ingest`, `final` and `assets` buckets are `object_store` in memory;
 //! - the clock is a [`FakeClock`] the test moves forward;
 //! - TMDB is a [`FakeTmdb`] (`tmdb.rs`), empty until the test adds Movies;
 //! - SQLite runs in memory, with the real migrations.
@@ -20,13 +24,14 @@
 
 pub mod tmdb;
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use asset_server::app::{App, Config};
+use asset_server::ports::broker::{BrokerSender, InMemoryBroker, RecordedTasks, Source};
 use asset_server::ports::clock::FakeClock;
-use asset_server::ports::marker_events::{InMemoryMarkerEvents, MarkerEventSender};
 use asset_server::ports::storage::Buckets;
 use axum::Router;
 use axum::body::Body;
@@ -46,6 +51,9 @@ use tmdb::FakeTmdb;
 /// A real event RustFS published (for an upload of `sample.mp4` to `ingest`).
 const RUSTFS_EVENT: &str = include_str!("../../../transcoder/tests/fixtures/rustfs-event.json");
 
+/// The worker [`TestApp::finish_transcode`] runs on.
+pub const WORKER: &str = "transcoder-1";
+
 pub struct TestApp {
     app: App,
     router: Router,
@@ -53,8 +61,11 @@ pub struct TestApp {
     pub clock: Arc<FakeClock>,
     pub tmdb: Arc<FakeTmdb>,
     config: Config,
-    markers: MarkerEventSender,
-    marker_listener: JoinHandle<()>,
+    broker: BrokerSender,
+    tasks: Arc<RecordedTasks>,
+    listener: JoinHandle<()>,
+    /// The eTag of the latest upload of each key.
+    etags: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl TestApp {
@@ -74,6 +85,7 @@ impl TestApp {
             NEXT_DB.fetch_add(1, Ordering::Relaxed)
         );
         let buckets = Buckets {
+            ingest: Arc::new(InMemory::new()),
             final_: Arc::new(InMemory::new()),
             assets: Arc::new(InMemory::new()),
         };
@@ -84,7 +96,8 @@ impl TestApp {
         configure(&mut config);
         let clock = Arc::new(FakeClock::default());
         let tmdb = Arc::new(FakeTmdb::new(clock.clone()));
-        Self::start_on(config, buckets, clock, tmdb).await
+        let tasks = Arc::new(RecordedTasks::default());
+        Self::start_on(config, buckets, clock, tmdb, tasks, Default::default()).await
     }
 
     async fn start_on(
@@ -92,15 +105,25 @@ impl TestApp {
         buckets: Buckets,
         clock: Arc<FakeClock>,
         tmdb: Arc<FakeTmdb>,
+        tasks: Arc<RecordedTasks>,
+        etags: Arc<Mutex<HashMap<String, String>>>,
     ) -> Self {
-        let app = App::start(config.clone(), buckets.clone(), clock.clone(), tmdb.clone())
-            .await
-            .expect("the asset server starts");
-        let (markers, source) = InMemoryMarkerEvents::new();
-        let marker_listener = app.spawn_marker_listener(source);
+        let app = App::start(
+            config.clone(),
+            buckets.clone(),
+            clock.clone(),
+            tmdb.clone(),
+            tasks.clone(),
+        )
+        .await
+        .expect("the asset server starts");
+        let (broker, source) = InMemoryBroker::new();
+        let listener = app.spawn_job_listener(source);
         TestApp {
-            markers,
-            marker_listener,
+            broker,
+            listener,
+            tasks,
+            etags,
             router: app.router(),
             app,
             buckets,
@@ -111,8 +134,7 @@ impl TestApp {
     }
 
     /// Stops the asset server and starts it again on the same database and
-    /// buckets: anything that happened meanwhile is only seen by the startup
-    /// reconcile.
+    /// buckets: the startup reconcile runs.
     pub async fn restart(self) -> Self {
         let TestApp {
             app,
@@ -120,71 +142,149 @@ impl TestApp {
             clock,
             tmdb,
             config,
-            marker_listener,
+            listener,
+            tasks,
+            etags,
             ..
         } = self;
-        marker_listener.abort();
+        listener.abort();
         // Keep the in-memory database alive while the old app goes away.
         let keep = app.database();
         drop(app);
-        let restarted = Self::start_on(config, buckets, clock, tmdb).await;
+        let restarted = Self::start_on(config, buckets, clock, tmdb, tasks, etags).await;
         drop(keep);
         restarted
     }
 
     // --- inputs -----------------------------------------------------------
 
-    /// The transcoder finishes `key`: its output and output marker
-    /// (`<id>/source.json`) appear in `final`, and RustFS's event for the
-    /// marker goes through the marker listener. Returns once the listener has
-    /// handled (acknowledged) it.
+    /// A transcoder runs the whole way for `key`: the upload, `accepted` on
+    /// [`WORKER`], the output in `final`, `completed`. Returns once the asset
+    /// server has handled (acknowledged) each message.
     pub async fn finish_transcode(&self, key: &str) {
-        self.finish_transcode_without_event(key).await;
+        self.upload(key).await;
+        self.accept(key, WORKER).await;
+        self.complete(key, WORKER).await;
+    }
+
+    /// `key` is uploaded again and a transcoder starts on the new version: it
+    /// removes the old output first, so the output is incomplete until
+    /// [`complete`](Self::complete) (or [`finish_transcode`](Self::finish_transcode)).
+    pub async fn start_retranscode(&self, key: &str) {
+        self.upload(key).await;
+        self.accept(key, WORKER).await;
         let id = dodoglass_ids::task_id_from_key(key);
-        self.send_marker_event(final_event(&[&format!("{id}/source.json")]))
+        self.delete_prefix(&self.buckets.final_, &format!("{id}/"))
             .await;
     }
 
-    /// Any message on `dodoglass/final`; returns once the marker listener has
-    /// handled (acknowledged) it.
-    pub async fn send_marker_event(&self, payload: Vec<u8>) {
-        self.markers.send(payload).await;
+    /// A new version of `key` lands in `ingest`, and RustFS's event for it
+    /// goes to the asset server. Returns its eTag.
+    pub async fn upload(&self, key: &str) -> String {
+        static CONTENT: AtomicU64 = AtomicU64::new(0);
+        let content = format!("video {}", CONTENT.fetch_add(1, Ordering::Relaxed));
+        self.put(&self.buckets.ingest, key, content.as_bytes())
+            .await;
+        let etag = self
+            .buckets
+            .ingest
+            .head(&Path::parse(key).unwrap())
+            .await
+            .unwrap()
+            .e_tag
+            .unwrap();
+        self.etags
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), etag.clone());
+        self.send(Source::Ingest, ingest_event(&[(key, &etag)]))
+            .await;
+        etag
     }
 
-    /// As [`finish_transcode`](Self::finish_transcode), but the event is lost
-    /// (the asset server was down, the broker dropped it): only a reconcile
-    /// finds the output.
-    pub async fn finish_transcode_without_event(&self, key: &str) {
+    /// `worker` publishes `accepted` for the latest upload of `key`.
+    pub async fn accept(&self, key: &str, worker: &str) {
+        self.send_job_event(self.job_event(key, worker, json!({"event": "accepted"})))
+            .await;
+    }
+
+    /// `worker` finishes `key`: its output appears in `final`, `completed`
+    /// goes out, and the transcoder deletes the input.
+    pub async fn complete(&self, key: &str, worker: &str) {
         let id = dodoglass_ids::task_id_from_key(key);
         for file in ["hls/master.m3u8", "dash/manifest.mpd"] {
             self.put(&self.buckets.final_, &format!("{id}/{file}"), b"manifest")
                 .await;
         }
-        let marker = json!({
-            "input": { "bucket": "ingest", "key": key },
-            "etag": "748965504cce42abd1c302a2971f98c7-2",
-            "formats": ["hls", "dash"],
-            "completed_ms": 1_793_128_170_038u64,
-            "worker": "test-worker",
+        let completed = json!({
+            "event": "completed",
+            "manifests": {
+                "hls": format!("{id}/hls/master.m3u8"),
+                "dash": format!("{id}/dash/manifest.mpd"),
+            },
         });
-        self.put(
-            &self.buckets.final_,
-            &format!("{id}/source.json"),
-            &serde_json::to_vec_pretty(&marker).unwrap(),
-        )
-        .await;
+        self.send_job_event(self.job_event(key, worker, completed))
+            .await;
+        let _ = self.buckets.ingest.delete(&Path::parse(key).unwrap()).await;
     }
 
-    /// `key` is uploaded again and the transcoder starts on the new version:
-    /// it deletes the old output marker first (no event for that), so the
-    /// output is incomplete until [`finish_transcode`](Self::finish_transcode).
-    pub async fn start_retranscode(&self, key: &str) {
-        let id = dodoglass_ids::task_id_from_key(key);
+    /// `key` disappears from `ingest` (deleted by someone), without an event.
+    pub async fn remove_upload(&self, key: &str) {
         self.buckets
-            .final_
-            .delete(&Path::parse(format!("{id}/source.json")).unwrap())
+            .ingest
+            .delete(&Path::parse(key).unwrap())
             .await
             .unwrap();
+    }
+
+    /// `worker`'s attempt at `key` fails with `error`.
+    pub async fn fail(&self, key: &str, worker: &str, error: &str) {
+        let failed = json!({"event": "failed", "error": error});
+        self.send_job_event(self.job_event(key, worker, failed))
+            .await;
+    }
+
+    /// `worker`'s registration is cleared: its last will (or its own
+    /// unregistering), an empty retained message.
+    pub async fn worker_gone(&self, worker: &str) {
+        self.send(Source::Worker(worker.into()), Vec::new()).await;
+    }
+
+    /// A job event for the latest upload of `key`, with `event`'s fields.
+    pub fn job_event(&self, key: &str, worker: &str, event: Value) -> Value {
+        let etag = self.etags.lock().unwrap().get(key).cloned();
+        let mut message = json!({
+            "task": dodoglass_ids::task_id_from_key(key),
+            "worker": worker,
+            "input": {"bucket": "ingest", "key": key, "etag": etag},
+            "time_ms": 1_793_128_170_038u64,
+        });
+        message
+            .as_object_mut()
+            .unwrap()
+            .extend(event.as_object().unwrap().clone());
+        message
+    }
+
+    /// Any message on `dodoglass/jobs`.
+    pub async fn send_job_event(&self, event: Value) {
+        self.send(Source::Jobs, serde_json::to_vec(&event).unwrap())
+            .await;
+    }
+
+    /// Any message from the broker; returns once the asset server has
+    /// handled (acknowledged) it.
+    pub async fn send(&self, source: Source, payload: Vec<u8>) {
+        self.broker.send(source, payload).await;
+    }
+
+    /// The tasks published on `dodoglass/transcode` so far, as JSON.
+    pub fn published_tasks(&self) -> Vec<Value> {
+        self.tasks
+            .all()
+            .iter()
+            .map(|t| serde_json::to_value(t).unwrap())
+            .collect()
     }
 
     /// The output of `key` disappears from `final` and a reconcile notices:
@@ -299,30 +399,28 @@ impl TestApp {
     }
 }
 
-/// RustFS's event for new objects `keys` in `final` (e.g. `<id>/source.json`),
-/// one record per key, with the keys form-encoded the way S3 events carry
-/// them. Built from a real event RustFS published (for an upload to `ingest`).
-pub fn final_event(keys: &[&str]) -> Vec<u8> {
+/// RustFS's event for new objects in `ingest`, one record per `(key, eTag)`,
+/// with the keys form-encoded the way S3 events carry them. Built from a real
+/// event RustFS published.
+pub fn ingest_event(objects: &[(&str, &str)]) -> Vec<u8> {
     let mut event: Value = serde_json::from_str(RUSTFS_EVENT).unwrap();
-    let mut record = event["Records"][0].clone();
-    record["bucket_name"] = json!("final");
-    record["data"]["s3"]["bucket"]["name"] = json!("final");
-    record["data"]["s3"]["bucket"]["arn"] = json!("arn:aws:s3:::final");
-    event["Records"] = keys
+    let record = event["Records"][0].clone();
+    event["Records"] = objects
         .iter()
-        .map(|key| {
+        .map(|(key, etag)| {
             let mut record = record.clone();
             record["object_name"] = json!(key);
             record["data"]["s3"]["object"]["key"] = json!(form_encode(key));
+            record["data"]["s3"]["object"]["eTag"] = json!(etag);
             record
         })
         .collect();
     serde_json::to_vec(&event).unwrap()
 }
 
-/// `abc/source.json` → `abc%2Fsource.json`, `The Matrix (1999)` →
+/// `a/b.mkv` → `a%2Fb.mkv`, `The Matrix (1999)` →
 /// `The+Matrix+%281999%29`: form-encoded, as RustFS sends keys in events
-/// (checked against a real event for a marker in `final`).
+/// (checked against a real event).
 fn form_encode(key: &str) -> String {
     const KEEP: &AsciiSet = &NON_ALPHANUMERIC
         .remove(b'-')

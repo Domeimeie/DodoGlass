@@ -11,7 +11,10 @@ use object_store::aws::AmazonS3Builder;
 /// One store per bucket.
 #[derive(Clone)]
 pub struct Buckets {
-    /// The transcoder's outputs: `<task id>/...` with `<task id>/source.json`.
+    /// Uploads waiting to be transcoded: only read, to check before a
+    /// restart that the upload is still there.
+    pub ingest: Arc<dyn ObjectStore>,
+    /// The transcoder's outputs: `<task id>/hls/...`, `<task id>/dash/...`.
     pub final_: Arc<dyn ObjectStore>,
     /// Images the asset server stores.
     pub assets: Arc<dyn ObjectStore>,
@@ -25,7 +28,7 @@ pub struct S3Settings {
 }
 
 impl Buckets {
-    pub fn s3(s3: &S3Settings, final_: &str, assets: &str) -> Result<Buckets> {
+    pub fn s3(s3: &S3Settings, ingest: &str, final_: &str, assets: &str) -> Result<Buckets> {
         let bucket = |name: &str| -> Result<Arc<dyn ObjectStore>> {
             let store = AmazonS3Builder::new()
                 .with_endpoint(&s3.endpoint)
@@ -41,6 +44,7 @@ impl Buckets {
             Ok(Arc::new(store))
         };
         Ok(Buckets {
+            ingest: bucket(ingest)?,
             final_: bucket(final_)?,
             assets: bucket(assets)?,
         })
@@ -49,7 +53,11 @@ impl Buckets {
     /// Lists each bucket once, so that a wrong endpoint, credentials or bucket
     /// name fail at startup.
     pub async fn check(&self) -> Result<()> {
-        for (name, store) in [("final", &self.final_), ("assets", &self.assets)] {
+        for (name, store) in [
+            ("ingest", &self.ingest),
+            ("final", &self.final_),
+            ("assets", &self.assets),
+        ] {
             store
                 .list_with_delimiter(None)
                 .await
@@ -59,26 +67,19 @@ impl Buckets {
     }
 }
 
-/// Deletes the output of Media file `id` from `final`: everything under
-/// `<id>/`, its output marker (`<id>/source.json`) first, so that a deletion
-/// cut short never leaves a marker the reconciler would place again.
+/// Deletes the output of Media file `id` from `final`: everything under `<id>/`.
 pub async fn delete_output(final_: &dyn ObjectStore, id: &str) -> Result<()> {
     use futures_util::TryStreamExt;
     use object_store::ObjectStoreExt;
     use object_store::path::Path;
 
-    async fn delete(store: &dyn ObjectStore, path: &Path) -> Result<()> {
-        match store.delete(path).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    delete(final_, &Path::parse(format!("{id}/source.json"))?).await?;
     let prefix = Path::parse(id)?;
     let objects: Vec<_> = final_.list(Some(&prefix)).try_collect().await?;
     for object in objects {
-        delete(final_, &object.location).await?;
+        match final_.delete(&object.location).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
 }

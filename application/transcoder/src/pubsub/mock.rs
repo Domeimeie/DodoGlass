@@ -6,6 +6,7 @@
 //! │   ├── claimed/              ← tasks a worker took (renamed: <name>.json.<worker>)
 //! │   └── rejected/             ← messages that were not valid tasks
 //! ├── transcode.status.jsonl    ← status messages, one JSON object per line
+//! ├── transcode.jobs.jsonl      ← job events (accepted, completed, failed), one per line
 //! └── workers/<worker>.json     ← registered workers
 //! ```
 //!
@@ -21,8 +22,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tracing::warn;
 
+use serde::Serialize;
+
 use super::{
-    PubSub, Publisher, STATUS_CHANNEL, StatusEvent, StatusMessage, TASK_CHANNEL, Task, WorkerInfo,
+    JOBS_CHANNEL, JobMessage, PubSub, Publisher, STATUS_CHANNEL, StatusEvent, StatusMessage,
+    TASK_CHANNEL, Task, WorkerInfo,
 };
 
 /// How often the inbox is checked for new task files.
@@ -36,6 +40,7 @@ pub struct MockPubSub {
 #[derive(Clone)]
 pub struct MockPublisher {
     status_file: PathBuf,
+    jobs_file: PathBuf,
 }
 
 impl MockPubSub {
@@ -132,6 +137,7 @@ impl PubSub for MockPubSub {
     fn publisher(&self) -> MockPublisher {
         MockPublisher {
             status_file: self.root.join(format!("{STATUS_CHANNEL}.jsonl")),
+            jobs_file: self.root.join(format!("{JOBS_CHANNEL}.jsonl")),
         }
     }
 
@@ -145,11 +151,16 @@ impl Publisher for MockPublisher {
     async fn publish(&self, message: &StatusMessage) -> Result<()> {
         append_line(&self.status_file, message)
     }
+
+    /// The file is written once the line is appended: that is the confirmation.
+    async fn publish_job(&self, message: &JobMessage) -> Result<()> {
+        append_line(&self.jobs_file, message)
+    }
 }
 
 /// Appends one JSON line. A single small append is atomic, so concurrent
 /// publishers don't interleave their lines.
-fn append_line(path: &Path, message: &StatusMessage) -> Result<()> {
+fn append_line(path: &Path, message: &impl Serialize) -> Result<()> {
     let mut line = serde_json::to_string(message)?;
     line.push('\n');
     OpenOptions::new()

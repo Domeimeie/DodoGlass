@@ -48,20 +48,9 @@ async fn a_movie_whose_only_media_file_is_missing_is_hidden() {
 }
 
 #[tokio::test]
-async fn without_its_event_the_output_marker_counts_once_a_reconcile_has_run() {
+async fn a_movie_stays_listed_after_a_restart_of_the_asset_server() {
     let app = TestApp::start().await;
-
-    app.finish_transcode_without_event(MATRIX).await;
-    assert_eq!(app.get_json("/movies").await, json!([]));
-
-    app.reconcile().await;
-    assert_eq!(app.get_json("/movies").await.as_array().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn a_transcode_finished_while_the_asset_server_was_down_is_found_at_startup() {
-    let app = TestApp::start().await;
-    app.finish_transcode_without_event(MATRIX).await;
+    app.finish_transcode(MATRIX).await;
     let app = app.restart().await;
 
     let movies = app.get_json("/movies").await;
@@ -84,12 +73,8 @@ async fn every_record_of_a_message_is_placed_with_its_key_decoded() {
     let app = TestApp::start().await;
     let amelie = "movies/Amélie (2001)/amélie [director's cut]+extra.mkv";
 
-    app.finish_transcode_without_event(MATRIX).await;
-    app.finish_transcode_without_event(amelie).await;
-
-    let marker = |key| format!("{}/source.json", dodoglass_ids::task_id_from_key(key));
-    app.send_marker_event(common::final_event(&[&marker(MATRIX), &marker(amelie)]))
-        .await;
+    app.finish_transcode(MATRIX).await;
+    app.finish_transcode(amelie).await;
 
     let movies = app.get_json("/movies").await;
     assert_eq!(movies[0]["name"], "Amélie");

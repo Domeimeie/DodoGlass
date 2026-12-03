@@ -13,6 +13,7 @@ pub struct Object {
     pub bucket: String,
     /// URL-decoded.
     pub key: String,
+    pub etag: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -45,6 +46,8 @@ struct BucketEntity {
 #[derive(Deserialize)]
 struct ObjectEntity {
     key: String,
+    #[serde(rename = "eTag")]
+    etag: Option<String>,
 }
 
 /// All objects in one notification message (a message can hold several).
@@ -57,6 +60,7 @@ pub fn objects(payload: &[u8]) -> Result<Vec<Object>, String> {
         .map(|r| Object {
             bucket: r.data.s3.bucket.name,
             key: decode_key(&r.data.s3.object.key),
+            etag: r.data.s3.object.etag.filter(|e| !e.is_empty()),
         })
         .collect())
 }
