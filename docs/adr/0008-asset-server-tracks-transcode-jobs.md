@@ -24,8 +24,11 @@ transcoder stays completely stateless.
    worker by publishing a task on `dodoglass/transcode`, which the transcoders also take. A job whose
    input is no longer in `ingest` is closed instead.
 5. **Hang:** the transcoder watches its own transcode; when ffmpeg makes no progress for a while it
-   stops it and publishes `failed` on `dodoglass/jobs`. What happens to a failed job is decided
-   separately; until then it waits for an admin.
+   stops it and publishes `failed` on `dodoglass/jobs`.
+6. **Three attempts:** a job whose attempt ended without `completed` (its transcoder sent `failed`,
+   or died) is restarted, up to **3 attempts** in all. After the third, the job is **Failed** and
+   waits for an admin in the admin API, with the last error; an admin can restart it by hand, which
+   starts a new round of attempts.
 
 `dodoglass/jobs` is delivered reliably (QoS 1, the publisher waits for the confirmation);
 `dodoglass/status` (progress) stays best-effort. The asset server uses a persistent MQTT session, so
@@ -43,6 +46,9 @@ handled idempotently. Jobs are visible in the admin API only; viewers still see 
   of failure for the whole pipeline.
 - **A persistent session or startup scan in the transcoder** to resume its own work: would give the
   transcoder state.
+- **Restarting without a limit**: a file that can never be transcoded would keep the transcoders busy
+  forever. **Never restarting after `failed`**: a transient failure (such as a dropped upload) would
+  need an admin every time.
 
 ## Consequences
 

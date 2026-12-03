@@ -96,8 +96,14 @@ _Avoid_: Processing, transcoding, in progress
 A Transcode job whose transcoder confirmed the output complete; its Media file is Ready.
 _Avoid_: Completed, finished
 
+**Failed**:
+A Transcode job that ended without its output three times (its transcoder reported a failure or
+died); it is not restarted again and waits for an admin.
+_Avoid_: Error, broken, dead
+
 **Restart**:
-Starting a Transcode job again because its transcoder died; the upload is transcoded from the start.
+Starting a Transcode job again because its last attempt ended without output; the upload is
+transcoded from the start. At most three attempts are made before the job is Failed.
 _Avoid_: Retry (a retry is a repeated TMDB lookup), resume
 
 ### Visibility
