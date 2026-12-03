@@ -33,6 +33,8 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 use tracing::{debug, warn};
 
+use futures_util::future::BoxFuture;
+
 use crate::storage::Storage;
 
 /// Largest single file accepted. Segments are a few MB; this only guards
@@ -57,8 +59,23 @@ pub struct UploadServer {
     stats: Arc<Mutex<HashMap<String, Stats>>>,
 }
 
+/// Where the received files go: the bucket, or a stand-in in tests.
+pub trait Sink: Send + Sync + 'static {
+    fn put<'a>(&'a self, bucket: &'a str, key: &'a str, data: Bytes) -> BoxFuture<'a, Result<()>>;
+    fn delete<'a>(&'a self, bucket: &'a str, key: &'a str) -> BoxFuture<'a, Result<()>>;
+}
+
+impl Sink for Storage {
+    fn put<'a>(&'a self, bucket: &'a str, key: &'a str, data: Bytes) -> BoxFuture<'a, Result<()>> {
+        Box::pin(Storage::put(self, bucket, key, data))
+    }
+    fn delete<'a>(&'a self, bucket: &'a str, key: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(Storage::delete(self, bucket, key))
+    }
+}
+
 struct Shared {
-    storage: Arc<Storage>,
+    storage: Arc<dyn Sink>,
     bucket: String,
     prefix: String,
     stats: Arc<Mutex<HashMap<String, Stats>>>,
@@ -66,7 +83,7 @@ struct Shared {
 
 impl UploadServer {
     /// Starts listening on a free port on 127.0.0.1.
-    pub async fn start(storage: Arc<Storage>, bucket: String) -> Result<Self> {
+    pub async fn start(storage: Arc<dyn Sink>, bucket: String) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .context("cannot open the local upload endpoint")?;
