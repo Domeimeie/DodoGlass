@@ -219,40 +219,60 @@ Nothing that is uploaded is rejected: what does not fit waits for an admin inste
 
 ## How a Media file gets in
 
+**From upload to catalogue.** RustFS publishes bucket events on the MQTT broker; the transcoders and
+the asset server each subscribe to one topic:
+
 ```mermaid
-flowchart TB
-    Up(["upload to ingest<br/>movies/The Matrix (1999)/matrix.mkv"]) -.->|ObjectCreated| Ingest{{"dodoglass/ingest"}}
-    Ingest -->|"$share/transcoders"| T[Transcoder]
-    T -->|"1. output in final/&lt;id&gt;/<br/>2. final/&lt;id&gt;/source.json last"| Final[("bucket final")]
-    Final -.->|"ObjectCreated *source.json<br/>(ADR 0006)"| FinalTopic{{"dodoglass/final"}}
-    FinalTopic -->|"$share/assets"| Listener
+sequenceDiagram
+    autonumber
+    actor U as Uploader
+    participant S as RustFS
+    participant T as Transcoder
+    participant A as Asset server
 
-    subgraph AS["Asset server"]
-        Listener["marker listener:<br/>read final/&lt;id&gt;/source.json"] --> Check
-        Rec["reconcile final/*/source.json<br/>at startup + periodically<br/>(safety net, ADR 0001)"] --> Check
-        Check{"Media file<br/>known?"}
-        Check -->|no| Parse{"input.key fits the<br/>upload layout?<br/>(task id from key, ADR 0004)"}
-        Parse -->|yes| Place["find or create Movie<br/>or Show → Season → Episode<br/>Label from file name"]
-        Parse -->|no| Unassigned["Unassigned media file"]
-        Check -->|"yes, marker there"| Ready["Ready"]
-        Check -->|"yes, marker gone"| Missing["Missing"]
-        Place & Unassigned --> Ready
-    end
-
-    Final --> Rec
-    Ready & Missing --> DB[("SQLite")]
+    U->>S: upload to ingest
+    S-)T: via MQTT: dodoglass/ingest
+    T->>S: read video, write HLS + DASH to final
+    T->>S: write source.json last, delete input
+    S-)A: via MQTT: dodoglass/final
+    A->>S: read source.json
+    Note over A: place Media file as Ready,<br/>queue TMDB lookup
 ```
 
-1. The transcoder writes `source.json` last, once the output is complete (ADR 0001). RustFS
-   publishes that object's event on `dodoglass/final`, which only the asset server subscribes to
-   (as its own shared-subscription group), so output never triggers a transcode.
-2. The asset server reads the marker from `final`: `source.json` records the input as `{bucket,
-   key}`, and the key places the Media file (or makes it an Unassigned media file), **Ready** at
-   once. The id is the **same task id** the transcoder uses, from a crate both depend on.
-3. Events can be lost (the asset server was down, the broker restarted). The reconcile at startup
-   and every few minutes finds what they missed, and notices markers that are gone (**Missing**).
-4. What is still transcoding or has failed is not in the catalogue: it shows in the transcoder's
-   status messages and as inputs left in `ingest`.
+- **Step 2:** RustFS publishes the upload on `dodoglass/ingest` through the broker (Mosquitto). Only
+  the transcoders subscribe (`$share/transcoders/…`), and each upload goes to exactly one of them.
+- **Step 4:** `source.json` is written **last**, so it means "complete" (ADR 0001).
+- **Step 5:** RustFS publishes only `source.json` on `dodoglass/final`. Only the asset server
+  subscribes (`$share/assets/…`, ADR 0006), so output never triggers a transcode.
+- The asset server never sees the upload itself: what is still transcoding or has failed is not in the
+  catalogue. It shows in the transcoder's status messages (`dodoglass/status`) and as inputs left in
+  `ingest`.
+
+**Where the Media file goes.** The upload key recorded in `source.json` decides (ADR 0003); the Media
+file's id is the same task id the transcoder used, computed from the key by a crate both depend on
+(ADR 0004):
+
+```mermaid
+flowchart LR
+    K["upload key<br/>from source.json"] --> P{"fits the<br/>upload layout?"}
+    P -->|"movies/Name (Year)/file"| M["Movie<br/>+ Media file, Ready"]
+    P -->|"shows/Name (Year)/Season n/SxxEyy…"| E["Show → Season → Episode<br/>+ Media file, Ready"]
+    P -->|"anything else"| U["Unassigned media file,<br/>Ready"]
+```
+
+A Media file that is already known (a re-upload to the same path) keeps its Movie or Episode, Label and
+Locked fields and is simply Ready again.
+
+**The safety net.** Events can be lost: the asset server was down, the broker restarted. The reconcile
+compares the catalogue with `final` at startup and every few minutes:
+
+```mermaid
+flowchart LR
+    R["reconcile<br/>startup + every 300 s"] --> L["list final/*/source.json"]
+    L -->|"marker, but no Media file<br/>(event missed)"| P["place it as above"]
+    L -->|"Media file, but marker gone"| X["Missing"]
+    L -->|"marker back"| Y["Ready again"]
+```
 
 ### Media file states
 
