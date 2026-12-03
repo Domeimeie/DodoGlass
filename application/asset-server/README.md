@@ -1,90 +1,61 @@
 # DodoGlass Asset server
 
-The catalogue of Movies, Shows (Seasons, Episodes) and their Media files. It tracks every upload as
-a Transcode job, from `dodoglass/ingest` and the transcoders' job events, restarts the jobs of
-transcoders that died, and places the Media file as Ready from its upload path once the job is Done
-(ADR 0008, ADR 0003). A periodic reconcile marks Media files whose output is gone from `final`
-Missing. New Movies and Shows are matched against
-TMDB (a Show's Seasons and Episodes by number), and their images stored in `assets`. Their
-Ratings (TMDB's user score) are kept current by a periodic sweep (ADR 0005). The HTTP API serves
-the catalogue and the images. Every TMDB request goes through one prioritised queue and one
-rate limiter (ADR 0007).
-
-Design: [Asset server architecture page](../../docs/architecture/asset-server.md). Terms:
-`GLOSSARY.md` at the repository root.
+The catalogue of Movies, Shows and their Media files, with metadata from TMDB, served over HTTP.
+How it works: the [Asset server architecture page](../../docs/architecture/asset-server.md). Terms:
+`GLOSSARY.md`.
 
 ## Running it
 
 Requirements: Rust (stable, edition 2024) and [go-task](https://taskfile.dev). SQLite is built in.
-
 From the repository root:
 
 ```bash
-go-task dev                         # infra, then transcoder, asset server (127.0.0.1:8090) and docs;
-                                    # Ctrl+C stops the three services, the infra keeps running
+go-task dev                         # infra, transcoder, asset server (127.0.0.1:8090), docs
 go-task infra:upload KEY="movies/The Matrix (1999)/matrix.mkv" -- application/transcoder/sample.mp4
-curl -s localhost:8090/admin/jobs   # its Transcode job: queued, running, done
+curl -s localhost:8090/admin/jobs   # its Transcode job
 curl -s localhost:8090/movies       # listed once the job is Done
 ```
 
-To run the asset server alone, e.g. to read only its log: `go-task infra:up`, then
-`go-task asset-server:serve` (both from the repository root).
+Alone: `go-task infra:up`, then `go-task asset-server:serve`. TMDB lookups need a v3 API key or v4
+read access token in `ASSETS_TMDB_API_KEY`, e.g. in a git-ignored `.env` in this folder, which
+`serve` loads; the shell's value takes precedence ([setup](../../docs/architecture/setup.md#6-get-a-tmdb-key-optional)).
 
-TMDB lookups need an API key (v3 key or v4 read access token). Put it into a `.env` file in this
-folder, which git ignores and `go-task asset-server:serve` loads: `ASSETS_TMDB_API_KEY=...`. A value
-exported in the shell takes precedence. Without one, Movies and Shows keep the name and year from their folder.
+`go-task asset-server:serve -- --help` lists every setting; each is also an `ASSETS_*` variable
+(`--tmdb-rate` → `ASSETS_TMDB_RATE`). Durations read like `7d`, `36h` or `1h 30m`.
 
-`go-task asset-server:serve -- --help` lists every setting. Each one can also be set with an
-`ASSETS_*` environment variable. The database is `assets.db` in this folder by default; migrations
-run at startup.
+| Flag | Default | |
+|---|---|---|
+| `--database` | `assets.db` | migrations run at startup |
+| `--http-addr` | `127.0.0.1:8090` | |
+| `--mqtt-url` | `mqtt://localhost:1883` | |
+| `--mqtt-ingest-topic`, `--mqtt-jobs-topic`, `--mqtt-workers-topic` | `dodoglass/ingest`, `/jobs`, `/workers` | subscribed |
+| `--mqtt-transcode-topic` | `dodoglass/transcode` | restarts are published here |
+| `--mqtt-group` | `assets` | shared-subscription group |
+| `--mqtt-client-id` | `assets-<hostname>` | names the persistent session: keep it stable |
+| `--mqtt-session-expiry` | `1d` | how long the broker keeps messages while the asset server is down |
+| `--s3-endpoint`, `--s3-access-key`, `--s3-secret-key`, `--s3-region` | region `us-east-1` | required, except the region |
+| `--ingest-bucket`, `--final-bucket`, `--assets-bucket` | `ingest`, `final`, `assets` | `ingest` is only checked before a restart |
+| `--reconcile-interval` | `300` | seconds between two checks of `final` |
+| `--tmdb-api-key`, `--tmdb-language` | none, `en-US` | |
+| `--tmdb-concurrency`, `--tmdb-rate` | `4`, `20` | TMDB requests in flight, started per second |
+| `--rating-max-age`, `--rating-sweep-interval` | `7d`, `1h` | |
+| `--log-format` | `text` | or `json` |
 
-| Flag | Environment variable | Default | |
-|---|---|---|---|
-| `--mqtt-url` | `ASSETS_MQTT_URL` | `mqtt://localhost:1883` | the broker |
-| `--mqtt-ingest-topic`, `--mqtt-jobs-topic`, `--mqtt-workers-topic` | `ASSETS_MQTT_INGEST_TOPIC`, … | `dodoglass/ingest`, `dodoglass/jobs`, `dodoglass/workers` | what it subscribes to |
-| `--mqtt-transcode-topic` | `ASSETS_MQTT_TRANSCODE_TOPIC` | `dodoglass/transcode` | where it publishes restarts |
-| `--mqtt-group` | `ASSETS_MQTT_GROUP` | `assets` | shared-subscription group |
-| `--mqtt-client-id` | `ASSETS_MQTT_CLIENT_ID` | `assets-<hostname>` | names the persistent session: keep it stable |
-| `--mqtt-session-expiry` | `ASSETS_MQTT_SESSION_EXPIRY` | `1d` | how long the broker keeps job messages while the asset server is down |
-| `--ingest-bucket`, `--final-bucket`, `--assets-bucket` | `ASSETS_INGEST_BUCKET`, … | `ingest`, `final`, `assets` | `ingest` is only checked before a restart |
-| `--reconcile-interval` | `ASSETS_RECONCILE_INTERVAL` | `300` | seconds between two checks of the outputs in `final` |
-
-With a TMDB key, every TMDB request (images included) goes through one queue: new entries first,
-then retries, then Ratings (ADR 0007). New entries are queued as soon as they are placed, so there is
-no lookup interval any more (`ASSETS_TMDB_INTERVAL` and `--tmdb-interval` are gone). One rate
-limiter paces every request; admin actions go ahead of queued jobs:
-
-| Flag | Environment variable | Default | |
-|---|---|---|---|
-| `--tmdb-concurrency` | `ASSETS_TMDB_CONCURRENCY` | `4` | TMDB requests in flight at most |
-| `--tmdb-rate` | `ASSETS_TMDB_RATE` | `20` | TMDB requests started per second at most |
-
-On HTTP 429 every request waits for TMDB's `Retry-After` (10 s without one). A rating sweep queues
-the Ratings that have become too old:
-
-| Flag | Environment variable | Default | |
-|---|---|---|---|
-| `--rating-max-age` | `ASSETS_RATING_MAX_AGE` | `7d` | Ratings older than this are queued again |
-| `--rating-sweep-interval` | `ASSETS_RATING_SWEEP_INTERVAL` | `1h` | time between two sweeps |
-
-Both take a duration such as `7d`, `36h` or `1h 30m`. A sweep queues every stale Rating, oldest
-first, behind new entries and retries; the queue and its limiter pace them.
-
-Other tasks (from this folder): `go-task test`, `go-task lint`, `go-task fmt`, `go-task check`
-(fmt, clippy, tests).
+Tasks (`go-task <name>` here, `go-task asset-server:<name>` from the root): `test`, `lint`, `fmt`,
+`check` (fmt, clippy, tests), `clean` (build and database).
 
 ## Code layout
 
 | Module | What it does |
 |---|---|
-| `catalogue/` | The core: placing finished uploads (`placement.rs`), Media file states (Ready, Missing), Labels and the Default media file per owner (`media_files.rs`), Movies and what viewers see, including which Media file is shown as default (`movies.rs`), Shows, Seasons and Episodes (`shows.rs`), Unassigned media files and attaching them (`unassigned.rs`), TMDB outcomes (`match_state.rs`: the `MatchState` of an entry), what the TMDB queue reads: entries still to look up and whether one is due (`lookups.rs`) and Locked fields of Movies (`metadata.rs`) and of Shows, Seasons and Episodes (`show_metadata.rs`), Ratings, which are stale, and what fetching them writes (`ratings.rs`), fields edited by hand (locking them), unlocking, and what a picked Match or refresh applies to (`corrections.rs`), the admin's changes: default, Labels, removing Media files, deleting Hidden entries (`admin.rs`), listing Hidden entries (`hidden.rs`). Everything else goes through it |
-| `ports/` | The broker (`broker.rs`: messages in, restarts out; MQTT in `mqtt_broker.rs` on top of `mqtt_client.rs`), buckets (`storage.rs`), the clock (`clock.rs`: the time, and waiting for one, which a fake clock does by moving forward), TMDB (`tmdb.rs`: the `Tmdb` trait and the reqwest client; 429 is `RateLimited` with its `Retry-After`) |
-| `jobs/` | The job listener (ADR 0008): uploads, job events and worker registrations → `catalogue/jobs.rs`; `completed` places the Media file and queues its entries for TMDB; restarts (check `ingest`, publish on `dodoglass/transcode`) for it and for `POST /admin/jobs/{id}/restart`; ack after handling |
-| `reconcile.rs` | Manifests of every Media file in `final` → Missing, or Ready again; never places. At startup and periodically |
-| `queue/` | The TMDB queue (ADR 0007): jobs by priority, one per entry (`mod.rs`); the worker that works it off, fills it from the catalogue at startup and runs the rating sweep (`worker.rs`); the rate limiter every TMDB request goes through, and `Limited`, a `Tmdb` behind it as an admin's or a queued job's (`limiter.rs`) |
-| `matcher/` | TMDB lookups for new Movies and Shows (strict Match, Needs review, retries with backoff, 429 queued again), Seasons and Episodes of matched Shows by number, image download (`mod.rs`); one queue job: whatever is due for one entry (`jobs.rs`); fetching a stale Rating (`ratings.rs`); the lookups an admin asks for: picking a Match, refresh, attaching to a new Movie or Show from a TMDB id (`admin.rs`) |
-| `http/` | axum routes, one module per part of the API (`index.rs`: the start page, `movies.rs`, `shows.rs`, `images.rs`), merged in `mod.rs`; the API reference (`api_docs.rs`: `/openapi.json`, `/api-docs`). Handlers take `State<Catalogue>`, or `State<Matcher>` for what needs TMDB (both from `ApiState`; that Matcher's requests go ahead of queued jobs). The admin API is `http/admin/` (`media_files.rs`, `hidden.rs`, `jobs.rs`, `review.rs`, `unassigned.rs`, `corrections.rs`: Match, refresh, edit and unlock), nested under `/admin`: add a module there and merge its `routes()` (paths relative to `/admin`) in `admin/mod.rs` |
-| `app.rs` | Builds everything (one queue, one limiter, the admin's Matcher and the worker's); used by `main.rs` and by the tests |
+| `catalogue/` | the core; everything else goes through it. Placement (`placement.rs`), Transcode jobs (`jobs.rs`), Media file states, Labels and the default (`media_files.rs`), what viewers see (`movies.rs`, `shows.rs`), Unassigned (`unassigned.rs`), match state and due lookups (`match_state.rs`, `lookups.rs`), Locked fields (`metadata.rs`, `show_metadata.rs`), Ratings (`ratings.rs`), admin edits (`corrections.rs`, `admin.rs`, `hidden.rs`) |
+| `ports/` | the broker (`broker.rs`; MQTT in `mqtt_broker.rs`, `mqtt_client.rs`), buckets (`storage.rs`), the clock (`clock.rs`; a fake one moves forward instead of waiting), TMDB (`tmdb.rs`; 429 is `RateLimited`) |
+| `jobs/` | the job listener (ADR 0008): messages → `catalogue/jobs.rs`, placing on `completed`, restarts; ack after handling |
+| `reconcile.rs` | manifests in `final` → Missing or Ready again |
+| `queue/` | the TMDB queue (ADR 0007): jobs by priority (`mod.rs`), the worker and the rating sweep (`worker.rs`), the rate limiter (`limiter.rs`) |
+| `matcher/` | TMDB lookups and image downloads (`mod.rs`), one queue job (`jobs.rs`), Ratings (`ratings.rs`), the lookups an admin asks for (`admin.rs`) |
+| `http/` | axum routes per part of the API, merged in `mod.rs`; the start page (`index.rs`); the API reference (`api_docs.rs`). Handlers take `State<Catalogue>`, or `State<Matcher>` for TMDB (the admin's: ahead of queued jobs). Admin routes in `http/admin/`: add a module and merge its `routes()` in `admin/mod.rs` |
+| `app.rs` | builds everything; used by `main.rs` and the tests |
 | `db.rs`, `migrations/` | SQLite connection, portable-SQL migrations (ADR 0002) |
 
 ## Documenting an endpoint
