@@ -1,4 +1,4 @@
-//! `GET /images/<key>`: streams an image (a poster) from the `assets` bucket.
+//! `GET /images/<key>`: streams an image (a poster or still) from the `assets` bucket.
 
 use std::sync::Arc;
 
@@ -10,17 +10,32 @@ use axum::routing::get;
 use futures_util::TryStreamExt;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
+use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
 
-use super::ApiError;
+use super::{ApiError, ErrorBody};
 
-/// The image routes, with the `assets` bucket as their state.
+/// The image route, with the `assets` bucket as its state. A key contains `/`, which an OpenAPI
+/// path cannot say: the route is axum's wildcard `{*key}`, its spec entry from [`Images`].
 pub fn routes(assets: Arc<dyn ObjectStore>) -> OpenApiRouter {
-    OpenApiRouter::<Arc<dyn ObjectStore>>::new()
+    OpenApiRouter::<Arc<dyn ObjectStore>>::with_openapi(Images::openapi())
         .route("/images/{*key}", get(image))
         .with_state(assets)
 }
 
+#[derive(OpenApi)]
+#[openapi(paths(image))]
+struct Images;
+
+/// A poster or still, by the `image` field of a Movie, Show, Season or Episode.
+#[utoipa::path(get, path = "/images/{key}", tag = "read",
+    params(("key" = String, Path, description = "The image's key, e.g. `posters/abc.jpg`")),
+    responses(
+        (status = 200, description = "The image; its type follows the key's extension",
+            content_type = "image/jpeg", body = [u8]),
+        (status = 404, description = "No such image", body = ErrorBody),
+    ),
+)]
 async fn image(
     State(assets): State<Arc<dyn ObjectStore>>,
     UriPath(key): UriPath<String>,

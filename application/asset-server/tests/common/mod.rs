@@ -366,6 +366,11 @@ impl TestApp {
 
     // --- the HTTP API -----------------------------------------------------
 
+    /// The asset server's whole router, e.g. to list its routes.
+    pub fn router(&self) -> &Router {
+        &self.router
+    }
+
     pub async fn get(&self, uri: &str) -> (StatusCode, Value) {
         self.request(Request::get(uri).body(Body::empty()).unwrap())
             .await

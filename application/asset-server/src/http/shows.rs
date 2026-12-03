@@ -1,28 +1,37 @@
 //! Read API for Shows, their Seasons and their Episodes.
 
+use axum::Json;
 use axum::extract::{Path, State};
-use axum::routing::get;
-use axum::{Json, Router};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
-use super::ApiError;
-use super::ApiState;
+use super::{ApiError, ApiState, ErrorBody};
 use crate::catalogue::{Catalogue, EpisodeView, SeasonView, ShowView};
 
-pub fn routes() -> Router<ApiState> {
-    Router::new()
-        .route("/shows", get(list))
-        .route("/shows/{show}/seasons", get(seasons))
-        .route("/shows/{show}/seasons/{season}/episodes", get(episodes))
+pub fn routes() -> OpenApiRouter<ApiState> {
+    OpenApiRouter::new()
+        .routes(routes!(list_shows))
+        .routes(routes!(list_seasons))
+        .routes(routes!(list_episodes))
 }
 
-/// `GET /shows`: the Shows that are not Hidden.
-async fn list(State(catalogue): State<Catalogue>) -> Result<Json<Vec<ShowView>>, ApiError> {
+/// The Shows that are not Hidden.
+#[utoipa::path(get, path = "/shows", tag = "read", responses(
+    (status = 200, description = "The Shows", body = Vec<ShowView>),
+))]
+async fn list_shows(State(catalogue): State<Catalogue>) -> Result<Json<Vec<ShowView>>, ApiError> {
     Ok(Json(catalogue.visible_shows().await?))
 }
 
-/// `GET /shows/{show}/seasons`: the Seasons of a Show that are not Hidden;
-/// 404 if the Show is unknown or Hidden.
-async fn seasons(
+/// The Seasons of a Show that are not Hidden.
+#[utoipa::path(get, path = "/shows/{show}/seasons", tag = "read",
+    params(("show" = i32, Path, description = "The Show's id")),
+    responses(
+        (status = 200, description = "Its Seasons", body = Vec<SeasonView>),
+        (status = 404, description = "No such Show, or it is Hidden", body = ErrorBody),
+    ),
+)]
+async fn list_seasons(
     State(catalogue): State<Catalogue>,
     Path(show): Path<i32>,
 ) -> Result<Json<Vec<SeasonView>>, ApiError> {
@@ -33,10 +42,18 @@ async fn seasons(
         .ok_or_else(|| ApiError::not_found("no such show"))
 }
 
-/// `GET /shows/{show}/seasons/{season}/episodes`: the Episodes of a Season
-/// that are not Hidden, with their Ready Media files; 404 if the Season is
-/// unknown or Hidden.
-async fn episodes(
+/// The Episodes of a Season that are not Hidden, with their Ready Media files.
+#[utoipa::path(get, path = "/shows/{show}/seasons/{season}/episodes", tag = "read",
+    params(
+        ("show" = i32, Path, description = "The Show's id"),
+        ("season" = i32, Path, description = "The Season's number"),
+    ),
+    responses(
+        (status = 200, description = "Its Episodes", body = Vec<EpisodeView>),
+        (status = 404, description = "No such Season, or it is Hidden", body = ErrorBody),
+    ),
+)]
+async fn list_episodes(
     State(catalogue): State<Catalogue>,
     Path((show, season)): Path<(i32, i32)>,
 ) -> Result<Json<Vec<EpisodeView>>, ApiError> {

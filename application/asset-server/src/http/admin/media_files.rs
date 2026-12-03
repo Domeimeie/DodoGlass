@@ -1,34 +1,40 @@
 //! Admin API for single Media files: their state, including Missing ones,
 //! which the read API does not list, and the admin's changes to them.
 
+use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, put};
-use axum::{Json, Router};
 use serde::Deserialize;
+use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 use crate::catalogue::{Catalogue, Change, MediaFileState, MediaFileStatus};
-use crate::http::ApiError;
-use crate::http::ApiState;
+use crate::http::{ApiError, ApiState, ErrorBody};
 
-pub fn routes() -> Router<ApiState> {
-    Router::new()
-        .route("/media-files", get(list))
-        .route("/media-files/{id}", get(show).patch(edit).delete(remove))
-        .route("/media-files/{id}/default", put(set_default))
+pub fn routes() -> OpenApiRouter<ApiState> {
+    OpenApiRouter::new()
+        .routes(routes!(list_media_files))
+        .routes(routes!(show_media_file, rename_label, remove_media_file))
+        .routes(routes!(set_default))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 struct ListQuery {
     /// `missing`: only the Missing ones; every Media file if absent.
+    #[param(example = "missing")]
     state: Option<String>,
 }
 
-/// `GET /admin/media-files?state=missing`: the Missing Media files (every
-/// one without `state`), by upload key, each as `GET /admin/media-files/<id>`
-/// answers. 400 for any other `state`: only finished output is in the
-/// catalogue (ADR 0006), so there is nothing else to look for.
-async fn list(
+/// The Missing Media files (every one without `state`), by upload key.
+///
+/// Only finished output is in the catalogue (ADR 0006), so there is no other state to filter by.
+#[utoipa::path(get, path = "/media-files", tag = "media files", params(ListQuery), responses(
+    (status = 200, description = "The Media files", body = Vec<MediaFileStatus>),
+    (status = 400, description = "A `state` other than `missing`", body = ErrorBody),
+))]
+async fn list_media_files(
     State(catalogue): State<Catalogue>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Vec<MediaFileStatus>>, ApiError> {
@@ -54,26 +60,43 @@ pub(super) fn answer(change: Change, what: &str) -> Result<StatusCode, ApiError>
     }
 }
 
-/// `DELETE /admin/media-files/<id>`: deletes its output in `final` and its
-/// entry; its Movie or Episode stays.
-async fn remove(
+/// Deletes a Media file's output in `final` and its entry; its Movie or Episode stays.
+#[utoipa::path(delete, path = "/media-files/{id}", tag = "media files",
+    params(("id" = String, Path, description = "The Media file's id")),
+    responses(
+        (status = 204, description = "Removed; another Media file becomes the default for good"),
+        (status = 404, description = "No such Media file", body = ErrorBody),
+    ),
+)]
+async fn remove_media_file(
     State(catalogue): State<Catalogue>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     answer(catalogue.remove_media_file(&id).await?, "such Media file")
 }
 
-#[derive(Deserialize)]
-struct Edit {
+/// A new Label for a Media file.
+#[derive(Deserialize, ToSchema)]
+#[schema(example = json!({"label": "directors-cut"}))]
+struct RenameLabel {
     label: String,
 }
 
-/// `PATCH /admin/media-files/<id>` with `{"label"}`: renames its Label. 409
-/// if another Media file of the same Movie or Episode has it, 400 if empty.
-async fn edit(
+/// Renames a Media file's Label.
+#[utoipa::path(patch, path = "/media-files/{id}", tag = "media files",
+    params(("id" = String, Path, description = "The Media file's id")),
+    request_body = RenameLabel,
+    responses(
+        (status = 204, description = "Renamed"),
+        (status = 400, description = "The Label is empty", body = ErrorBody),
+        (status = 404, description = "No such Media file", body = ErrorBody),
+        (status = 409, description = "Another Media file of the same Movie or Episode has it", body = ErrorBody),
+    ),
+)]
+async fn rename_label(
     State(catalogue): State<Catalogue>,
     Path(id): Path<String>,
-    Json(edit): Json<Edit>,
+    Json(edit): Json<RenameLabel>,
 ) -> Result<StatusCode, ApiError> {
     answer(
         catalogue.rename_label(&id, &edit.label).await?,
@@ -81,8 +104,15 @@ async fn edit(
     )
 }
 
-/// `GET /admin/media-files/<id>`: `{"id", "key", "label", "state"}`.
-async fn show(
+/// One Media file's state, Ready or Missing.
+#[utoipa::path(get, path = "/media-files/{id}", tag = "media files",
+    params(("id" = String, Path, description = "The Media file's id")),
+    responses(
+        (status = 200, description = "The Media file", body = MediaFileStatus),
+        (status = 404, description = "No such Media file", body = ErrorBody),
+    ),
+)]
+async fn show_media_file(
     State(catalogue): State<Catalogue>,
     Path(id): Path<String>,
 ) -> Result<Json<MediaFileStatus>, ApiError> {
@@ -93,9 +123,15 @@ async fn show(
         .ok_or_else(|| ApiError::not_found(format!("no Media file {id}")))
 }
 
-/// `PUT /admin/media-files/<id>/default`: makes this Ready Media file the
-/// Default media file of its Movie or Episode. 409 if it is not Ready or is
-/// Unassigned.
+/// Makes this Ready Media file the Default media file of its Movie or Episode.
+#[utoipa::path(put, path = "/media-files/{id}/default", tag = "media files",
+    params(("id" = String, Path, description = "The Media file's id")),
+    responses(
+        (status = 204, description = "It is the default"),
+        (status = 404, description = "No such Media file", body = ErrorBody),
+        (status = 409, description = "It is not Ready, or Unassigned", body = ErrorBody),
+    ),
+)]
 async fn set_default(
     State(catalogue): State<Catalogue>,
     Path(id): Path<String>,

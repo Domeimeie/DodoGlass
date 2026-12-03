@@ -1,32 +1,38 @@
 //! Admin API for Transcode jobs (ADR 0008): listing them, one job, and
 //! restarting one by hand. Viewers never see jobs.
 
+use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use serde::Deserialize;
+use utoipa::IntoParams;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 use crate::catalogue::{Catalogue, JobState, JobView};
-use crate::http::{ApiError, ApiState};
+use crate::http::{ApiError, ApiState, ErrorBody};
 use crate::jobs::{Jobs, Restarted};
 
-pub fn routes() -> Router<ApiState> {
-    Router::new()
-        .route("/jobs", get(list))
-        .route("/jobs/{id}", get(show))
-        .route("/jobs/{id}/restart", post(restart))
+pub fn routes() -> OpenApiRouter<ApiState> {
+    OpenApiRouter::new()
+        .routes(routes!(list_jobs))
+        .routes(routes!(show_job))
+        .routes(routes!(restart_job))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 struct ListQuery {
-    /// Comma-separated states, e.g. `queued,running`; every job if absent.
+    /// Comma-separated states (`queued`, `running`, `done`, `failed`, `closed`); every job if absent.
+    #[param(example = "failed,queued")]
     state: Option<String>,
 }
 
-/// `GET /admin/jobs?state=failed,queued`: the jobs in those states (every
-/// one without `state`), the most recently changed first. 400 for an
-/// unknown state.
-async fn list(
+/// The Transcode jobs in the given states, the most recently changed first.
+#[utoipa::path(get, path = "/jobs", tag = "jobs", params(ListQuery), responses(
+    (status = 200, description = "The jobs", body = Vec<JobView>),
+    (status = 400, description = "An unknown state", body = ErrorBody),
+))]
+async fn list_jobs(
     State(catalogue): State<Catalogue>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Vec<JobView>>, ApiError> {
@@ -46,8 +52,15 @@ async fn list(
     Ok(Json(catalogue.jobs_in(states).await?))
 }
 
-/// `GET /admin/jobs/<id>`.
-async fn show(
+/// One Transcode job.
+#[utoipa::path(get, path = "/jobs/{id}", tag = "jobs",
+    params(("id" = String, Path, description = "The job's id")),
+    responses(
+        (status = 200, description = "The job", body = JobView),
+        (status = 404, description = "No such job", body = ErrorBody),
+    ),
+)]
+async fn show_job(
     State(catalogue): State<Catalogue>,
     Path(id): Path<String>,
 ) -> Result<Json<JobView>, ApiError> {
@@ -58,10 +71,16 @@ async fn show(
         .ok_or_else(|| ApiError::not_found(format!("no job {id}")))
 }
 
-/// `POST /admin/jobs/<id>/restart`: a new round of three attempts for a
-/// Failed (or Closed, or Queued) job; answers the job. 409 if it is Running
-/// or Done.
-async fn restart(
+/// Restarts a Failed, Closed or Queued job: a new round of three attempts.
+#[utoipa::path(post, path = "/jobs/{id}/restart", tag = "jobs",
+    params(("id" = String, Path, description = "The job's id")),
+    responses(
+        (status = 200, description = "The job: Queued, or Closed if its upload is gone", body = JobView),
+        (status = 404, description = "No such job", body = ErrorBody),
+        (status = 409, description = "It is Running or Done", body = ErrorBody),
+    ),
+)]
+async fn restart_job(
     State(jobs): State<Jobs>,
     Path(id): Path<String>,
 ) -> Result<Json<JobView>, ApiError> {

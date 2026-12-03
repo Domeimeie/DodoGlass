@@ -11,12 +11,12 @@ mod media_files;
 mod review;
 mod unassigned;
 
-use axum::Router;
+use utoipa_axum::router::OpenApiRouter;
 
 use crate::http::ApiState;
 
-pub fn routes() -> Router<ApiState> {
-    Router::new()
+pub fn routes() -> OpenApiRouter<ApiState> {
+    OpenApiRouter::new()
         .merge(corrections::routes())
         .merge(hidden::routes())
         .merge(jobs::routes())

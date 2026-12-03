@@ -1,27 +1,32 @@
 //! Admin API: the Needs review list. Picking a Match comes with the other
 //! admin corrections.
 
+use axum::Json;
 use axum::extract::State;
-use axum::routing::get;
-use axum::{Json, Router};
 use serde::Serialize;
+use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 use crate::catalogue::{Catalogue, NeedsReviewMovie, NeedsReviewShow};
 use crate::http::ApiError;
 use crate::http::ApiState;
 
-pub fn routes() -> Router<ApiState> {
-    Router::new().route("/needs-review", get(list))
+pub fn routes() -> OpenApiRouter<ApiState> {
+    OpenApiRouter::new().routes(routes!(needs_review))
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ToSchema)]
 struct NeedsReview {
     movies: Vec<NeedsReviewMovie>,
     shows: Vec<NeedsReviewShow>,
 }
 
-/// `GET /admin/needs-review`: every entry in Needs review with its candidates.
-async fn list(State(catalogue): State<Catalogue>) -> Result<Json<NeedsReview>, ApiError> {
+/// Every Movie and Show in Needs review, with its candidates.
+#[utoipa::path(get, path = "/needs-review", tag = "corrections", responses(
+    (status = 200, description = "The entries in Needs review", body = NeedsReview),
+))]
+async fn needs_review(State(catalogue): State<Catalogue>) -> Result<Json<NeedsReview>, ApiError> {
     Ok(Json(NeedsReview {
         movies: catalogue.movies_needing_review().await?,
         shows: catalogue.shows_needing_review().await?,

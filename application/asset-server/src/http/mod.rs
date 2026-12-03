@@ -27,7 +27,7 @@ use crate::catalogue::Catalogue;
 use crate::jobs::Jobs;
 use crate::matcher::Matcher;
 
-pub use error::ApiError;
+pub use error::{ApiError, ErrorBody};
 
 /// What handlers can take as `State<Catalogue>`, `State<Matcher>` or `State<Jobs>`.
 #[derive(Clone)]
@@ -58,10 +58,10 @@ impl FromRef<ApiState> for Matcher {
 /// The whole HTTP API, with its reference at `/openapi.json` and `/api-docs`.
 pub fn router(state: ApiState, assets: Arc<dyn ObjectStore>) -> Router {
     let (router, spec) = OpenApiRouter::with_openapi(api_docs::ApiDoc::openapi())
-        .merge(index::routes().into())
+        .merge(index::routes())
         .merge(movies::routes())
-        .merge(shows::routes().into())
-        .nest("/admin", admin::routes().into())
+        .merge(shows::routes())
+        .nest("/admin", admin::routes())
         .with_state(state)
         .merge(images::routes(assets))
         .split_for_parts();

@@ -13,12 +13,16 @@ use utoipa::openapi::OpenApi as Spec;
 #[openapi(
     info(
         title = "DodoGlass asset server",
-        description = "The catalogue of Movies and Shows and their Media files."
+        description = "The catalogue of Movies and Shows and their Media files. \
+            Every path under `/admin` is the admin API: no authentication, localhost only."
     ),
     tags(
+        (name = "start", description = "The start page."),
         (name = "read", description = "What viewers see: only entries that are not Hidden."),
-        (name = "admin", description = "The admin's view and changes; no authentication, localhost only."),
-        (name = "jobs", description = "Transcode jobs (admin)."),
+        (name = "corrections", description = "Admin: Needs review, Matches, Locked fields."),
+        (name = "media files", description = "Admin: Media files, Unassigned ones, Labels, the default."),
+        (name = "hidden", description = "Admin: Hidden entries, and deleting them."),
+        (name = "jobs", description = "Admin: Transcode jobs."),
     )
 )]
 pub struct ApiDoc;

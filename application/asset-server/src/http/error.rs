@@ -1,8 +1,9 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde_json::json;
+use serde::Serialize;
 use tracing::error;
+use utoipa::ToSchema;
 
 /// An error answered as `{"error": "..."}` with its status.
 #[derive(Debug)]
@@ -55,8 +56,19 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
+/// What every error answers.
+#[derive(Serialize, ToSchema)]
+#[schema(as = Error, example = json!({"error": "no such entry"}))]
+pub struct ErrorBody {
+    /// What went wrong, for a person to read.
+    error: String,
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({ "error": self.message }))).into_response()
+        let body = ErrorBody {
+            error: self.message,
+        };
+        (self.status, Json(body)).into_response()
     }
 }

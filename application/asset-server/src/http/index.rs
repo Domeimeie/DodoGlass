@@ -2,9 +2,9 @@
 //! address in a browser shows something useful instead of a 404. Only the endpoints without
 //! parameters are links; the others are listed with their parameters.
 
-use axum::Router;
 use axum::response::Html;
-use axum::routing::get;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 use super::ApiState;
 
@@ -56,10 +56,14 @@ const ADMIN: &[(&str, &str)] = &[
     ("/admin/jobs/{id}", "one Transcode job"),
 ];
 
-pub fn routes() -> Router<ApiState> {
-    Router::new().route("/", get(index))
+pub fn routes() -> OpenApiRouter<ApiState> {
+    OpenApiRouter::new().routes(routes!(index))
 }
 
+/// The start page: what to open in a browser.
+#[utoipa::path(get, path = "/", tag = "start", responses(
+    (status = 200, description = "An HTML page", content_type = "text/html", body = String),
+))]
 async fn index() -> Html<String> {
     Html(format!(
         r#"<!doctype html>
