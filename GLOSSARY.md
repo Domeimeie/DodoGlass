@@ -64,9 +64,8 @@ A descriptive field an admin has edited by hand; it is never overwritten by a ne
 
 ### Media file states
 
-The catalogue only learns of a Media file once its transcode is complete (ADR 0006), so these are
-the only two states. An upload still being transcoded, or whose transcode failed, is not a Media file
-yet.
+A Media file exists in the catalogue once its transcode is complete; before that only its Transcode
+job exists.
 
 **Ready**:
 A Media file whose transcoded output is complete and can be played.
@@ -76,6 +75,30 @@ _Avoid_: Done, finished, available, processing
 A Media file the catalogue knows whose transcoded output is gone from storage or incomplete: deleted,
 or being replaced by a re-upload to the same path.
 _Avoid_: Deleted, removed, failed
+
+### Transcode jobs
+
+**Transcode job**:
+One upload's way through the transcoder, tracked by the asset server from the upload until its Media
+file is Ready. Visible to admins only.
+_Avoid_: Task (the transcoder's own word for one run), processing
+
+**Queued**:
+A Transcode job whose upload no transcoder has accepted yet, or whose transcoder died and which waits
+to be restarted.
+_Avoid_: Pending, waiting
+
+**Running**:
+A Transcode job a transcoder has accepted and is working on.
+_Avoid_: Processing, transcoding, in progress
+
+**Done**:
+A Transcode job whose transcoder confirmed the output complete; its Media file is Ready.
+_Avoid_: Completed, finished
+
+**Restart**:
+Starting a Transcode job again because its transcoder died; the upload is transcoded from the start.
+_Avoid_: Retry (a retry is a repeated TMDB lookup), resume
 
 ### Visibility
 

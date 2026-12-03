@@ -1,5 +1,7 @@
 # The catalogue learns of a Media file only when its transcode is complete
 
+**Status:** superseded by ADR 0008: the asset server tracks Transcode jobs from the upload on and restarts those of transcoders that died.
+
 The asset server no longer listens to upload events on `dodoglass/ingest` or to the transcoder's
 status messages. It learns of a Media file from RustFS itself: an event rule on the `final` bucket
 publishes every new `source.json` (the output marker of ADR 0001) to `dodoglass/final`, delivered at

@@ -1,5 +1,7 @@
 # The transcoder's output marker decides when a Media file is Ready
 
+**Status:** superseded by ADR 0008: `source.json` is gone; the transcoder's reliable `completed` message decides Ready.
+
 The asset server treats a Media file as Ready only when `final/<id>/source.json` exists, and
 reconciles against the `final` bucket at startup and periodically. Status messages on
 `dodoglass/status` are only a hint to react quickly: they are published best-effort (`try_publish`,
