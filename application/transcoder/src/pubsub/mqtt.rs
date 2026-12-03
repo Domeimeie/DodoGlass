@@ -72,8 +72,9 @@ pub struct MqttPubSub {
     worker: String,
     client: AsyncClient,
     eventloop: Option<EventLoop>,
-    tasks_tx: mpsc::UnboundedSender<Task>,
-    tasks_rx: mpsc::UnboundedReceiver<Task>,
+    /// Each task with the connection it came in on.
+    tasks_tx: mpsc::UnboundedSender<(u64, Task)>,
+    tasks_rx: mpsc::UnboundedReceiver<(u64, Task)>,
     /// Counts connections; an acknowledgement is only valid on the connection
     /// the message came in on (packet ids start over after a reconnect).
     connection: Arc<AtomicU64>,
@@ -178,10 +179,19 @@ impl PubSub for MqttPubSub {
     }
 
     async fn next_task(&mut self) -> Result<Task> {
-        self.tasks_rx
-            .recv()
-            .await
-            .context("the MQTT connection was closed")
+        loop {
+            let (received_on, task) = self
+                .tasks_rx
+                .recv()
+                .await
+                .context("the MQTT connection was closed")?;
+            if received_on == self.connection.load(Ordering::Relaxed) {
+                return Ok(task);
+            }
+            // Its session is gone, so the broker hands it out again.
+            debug!(task = %task.id, "dropped: came in on an earlier connection");
+            task.ack.disarm();
+        }
     }
 
     fn publisher(&self) -> MqttPublisher {
@@ -210,6 +220,20 @@ impl PubSub for MqttPubSub {
         {
             warn!("MQTT connection did not close within 5 s");
         }
+        Ok(())
+    }
+
+    /// Disconnects; the background task reconnects with a clean session.
+    /// A normal disconnect, so the last will (and with it the restart of
+    /// this worker's jobs) is not triggered.
+    async fn hand_back(&mut self) -> Result<()> {
+        // From here on, acknowledgements and queued tasks of the old session are void.
+        self.connection.fetch_add(1, Ordering::Relaxed);
+        self.client
+            .disconnect()
+            .await
+            .context("cannot end the MQTT session")?;
+        info!("MQTT session ended to hand back unacknowledged uploads");
         Ok(())
     }
 }
@@ -242,7 +266,7 @@ struct Background {
     worker: String,
     registration: Vec<u8>,
     client: AsyncClient,
-    tasks: mpsc::UnboundedSender<Task>,
+    tasks: mpsc::UnboundedSender<(u64, Task)>,
     connection: Arc<AtomicU64>,
     stopping: Arc<AtomicBool>,
 }
@@ -261,7 +285,11 @@ impl Background {
                 Ok(Event::Incoming(Packet::SubAck(ack))) => {
                     debug!(reason_codes = ?ack.return_codes, "subscribed");
                 }
-                Ok(Event::Outgoing(Outgoing::Disconnect)) => break,
+                Ok(Event::Outgoing(Outgoing::Disconnect))
+                    if self.stopping.load(Ordering::Relaxed) =>
+                {
+                    break;
+                }
                 Ok(_) => {}
                 Err(_) if self.stopping.load(Ordering::Relaxed) => break,
                 Err(e) => {
@@ -318,10 +346,10 @@ impl Background {
 
         // The message is acknowledged when every task made from it is
         // finished, or right away if none is (the last clone is dropped).
+        let received_on = self.connection.load(Ordering::Relaxed);
         let ack = {
             let client = self.client.clone();
             let connection = self.connection.clone();
-            let received_on = connection.load(Ordering::Relaxed);
             let publish = publish.clone();
             Ack::new(move || {
                 if connection.load(Ordering::Relaxed) == received_on {
@@ -358,7 +386,7 @@ impl Background {
                 size_mb = format!("{:.1}", object.size as f64 / 1e6),
                 "task received"
             );
-            if self.tasks.send(task).is_err() {
+            if self.tasks.send((received_on, task)).is_err() {
                 return; // the service is shutting down
             }
         }
@@ -412,7 +440,7 @@ mod tests {
 
     /// A background handler with a client that is never connected, and the
     /// receiving end of its task channel.
-    fn background() -> (Background, mpsc::UnboundedReceiver<Task>, EventLoop) {
+    fn background() -> (Background, mpsc::UnboundedReceiver<(u64, Task)>, EventLoop) {
         let settings = MqttSettings {
             broker: "mqtt://localhost:1883".into(),
             topic: "dodoglass/ingest".into(),
@@ -462,7 +490,8 @@ mod tests {
             None,
         ));
 
-        let (from_upload, from_restart) = (tasks.try_recv().unwrap(), tasks.try_recv().unwrap());
+        let (from_upload, from_restart) =
+            (tasks.try_recv().unwrap().1, tasks.try_recv().unwrap().1);
         for task in [&from_upload, &from_restart] {
             assert_eq!(task.id, "sample-de8f39c7");
             assert_eq!(

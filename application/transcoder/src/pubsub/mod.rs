@@ -229,6 +229,9 @@ pub trait PubSub {
     fn publisher(&self) -> Self::Publisher;
     /// Remove this worker's registration.
     async fn unregister(&mut self) -> Result<()>;
+    /// End this worker's session and start a new one, so the broker hands
+    /// every message it left unacknowledged out again (to any worker).
+    async fn hand_back(&mut self) -> Result<()>;
 }
 
 /// Publishes status messages and job events.

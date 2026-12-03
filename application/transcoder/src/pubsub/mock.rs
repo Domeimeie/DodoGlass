@@ -145,6 +145,11 @@ impl PubSub for MockPubSub {
         let _ = fs::remove_file(self.worker_file());
         Ok(())
     }
+
+    /// Nothing to do: the mock has no acknowledgements, a claimed task stays claimed.
+    async fn hand_back(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl Publisher for MockPublisher {
