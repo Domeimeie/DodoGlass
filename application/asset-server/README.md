@@ -91,7 +91,9 @@ Other tasks (from this folder): `go-task test`, `go-task lint`, `go-task fmt`, `
 
 Tests drive the whole asset server in-process through its HTTP API, using `tests/common/mod.rs`.
 They describe inputs (finished transcodes and their marker events, outputs disappearing, time
-passing) and assert only on HTTP responses: never on database rows or internal structs. Nothing runs on a timer.
+passing) and assert only on HTTP responses: never on database rows or internal structs (the one
+exception, `tests/media_file_owner.rs`, tries a CHECK the catalogue never trips with plain SQL on
+the real migrations). Nothing runs on a timer.
 
 ```rust
 mod common;
