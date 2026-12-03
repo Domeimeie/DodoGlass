@@ -39,9 +39,8 @@ aws s3api put-bucket-notification-configuration --bucket ingest \
     --notification-configuration file:///init/ingest-notification.json
 echo "event rule on ingest: set (.mp4 .mov .mkv -> MQTT topic dodoglass/ingest)"
 
-# New output markers only (ADR 0006): the asset server places a Media file once its transcode is
-# complete. A separate topic, which the transcoders do not subscribe to, so output never triggers
-# a transcode.
+# No rule on final: the asset server learns of finished output from the job events on
+# dodoglass/jobs (ADR 0008). An empty configuration removes a rule an older setup made.
 aws s3api put-bucket-notification-configuration --bucket final \
-    --notification-configuration file:///init/final-notification.json
-echo "event rule on final: set (source.json -> MQTT topic dodoglass/final)"
+    --notification-configuration '{}'
+echo "event rule on final: none"
