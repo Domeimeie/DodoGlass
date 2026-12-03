@@ -20,13 +20,15 @@ Requirements: Rust (stable, edition 2024) and [go-task](https://taskfile.dev). S
 From the repository root:
 
 ```bash
-go-task infra:up                    # RustFS + Mosquitto, buckets ingest, final and assets
-go-task transcoder:serve-s3         # in a second terminal
-go-task asset-server:serve          # in a third terminal; HTTP API on 127.0.0.1:8090
+go-task dev                         # infra, then transcoder, asset server (127.0.0.1:8090) and docs;
+                                    # Ctrl+C stops the three services, the infra keeps running
 go-task infra:upload KEY="movies/The Matrix (1999)/matrix.mkv" -- application/transcoder/sample.mp4
 curl -s localhost:8090/movies       # listed as soon as the transcode is complete (its marker's
                                     # event; or the next reconcile: every 300 s, --reconcile-interval)
 ```
+
+To run the asset server alone, e.g. to read only its log: `go-task infra:up`, then
+`go-task asset-server:serve` (both from the repository root).
 
 TMDB lookups need an API key (v3 key or v4 read access token). Put it into a `.env` file in this
 folder, which git ignores and `go-task asset-server:serve` loads: `ASSETS_TMDB_API_KEY=...`. A value

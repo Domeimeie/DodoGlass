@@ -13,3 +13,17 @@ includes:
   asset-server:
     taskfile: ./application/asset-server
     dir: ./application/asset-server
+
+tasks:
+  dev:
+    desc: 'Start everything for development: infra, then transcoder, asset server and docs together (Ctrl+C stops the three; the infra keeps running)'
+    cmds:
+      - task: infra:up
+      # A second go-task runs the three services in parallel with prefixed output; Ctrl+C reaches
+      # all of them. They start only after infra:up, so they never hold connections to an old RustFS.
+      - '{{.TASK_EXE}} --parallel --failfast --output prefixed transcoder:serve-s3 asset-server:serve docs:serve'
+
+  dev:down:
+    desc: Stop the infrastructure too (bucket contents are kept)
+    cmds:
+      - task: infra:down

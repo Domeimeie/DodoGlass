@@ -1,8 +1,36 @@
 # Setup
 
 Step by step from a fresh **Fedora** machine to a working development environment: RustFS and
-Mosquitto in Docker, the transcoder and the asset server native. Tested on Fedora 44. What the parts are and why they are
-configured this way: see [Infrastructure](infrastructure.md).
+Mosquitto in Docker, the transcoder and the asset server native. Tested on Fedora 44. What the parts
+are and why they are configured this way: see [Infrastructure](infrastructure.md).
+
+## Quick start (once set up)
+
+From the repository root, one command starts all four parts:
+
+```bash
+go-task dev
+```
+
+| Part | How it runs | Address |
+|---|---|---|
+| RustFS + Mosquitto | Docker, in the background (`infra:up` first) | `localhost:9000` (S3), `:9001` (web console), `:1883` (MQTT) |
+| Transcoder | native, in this terminal | |
+| Asset server | native, in this terminal | <http://127.0.0.1:8090/movies> |
+| Docs | native, in this terminal | <http://127.0.0.1:8001/architecture/> |
+
+The three services start only after the infrastructure is up, and their log lines are prefixed
+(`[transcoder:serve-s3] …`, `[asset-server:serve] …`, `[docs:serve] …`). **Ctrl+C** stops the three
+services; the final `task: Failed … exit status 130` lines only say they were stopped by Ctrl+C. The
+infrastructure keeps running, so the next `go-task dev` starts in seconds; `go-task dev:down` stops it
+too. Upload with `go-task infra:upload KEY="movies/<Name> (<Year>)/<file>" -- <file>` (see step 7).
+
+After changing code, Ctrl+C and `go-task dev` again: cargo rebuilds only what changed. If the
+infrastructure was restarted while services were running (`infra:up` recreating a container, `infra:reset`),
+restart the services too.
+
+The steps below set a new machine up; steps 3 to 7 start each part on its own, which is still useful to
+see one part's output alone.
 
 ## 1. Install the tools
 
@@ -204,7 +232,9 @@ All from the repository root:
 
 | Command | What it does |
 |---|---|
-| `go-task infra:up` | Start everything, set up buckets and the event rules |
+| `go-task dev` | **Start everything**: infra, then transcoder, asset server and docs (Ctrl+C stops the three) |
+| `go-task dev:down` | Stop the infrastructure too |
+| `go-task infra:up` | Start only the infrastructure; set up buckets, folders and the event rules |
 | `go-task infra:down` | Stop everything; bucket contents are kept |
 | `go-task infra:reset` | Stop and **delete all bucket contents**, then start fresh (asks first) |
 | `go-task infra:watch` | Print every MQTT message |
