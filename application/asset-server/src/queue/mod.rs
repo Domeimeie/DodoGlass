@@ -128,14 +128,20 @@ impl Queue {
         self.pushed.notify_one();
     }
 
-    /// Queues a job for each of `entries`, in order.
+    /// Queues a job for each of `entries`, in order, and wakes the worker if
+    /// there was any (else the worker, which calls this each round, would
+    /// wake itself again and again).
     pub fn push_all(&self, entries: impl IntoIterator<Item = EntryId>, priority: Priority) {
         let mut jobs = self.jobs.lock().unwrap();
+        let mut any = false;
         for entry in entries {
             jobs.push(entry, priority);
+            any = true;
         }
         drop(jobs);
-        self.pushed.notify_one();
+        if any {
+            self.pushed.notify_one();
+        }
     }
 
     /// How many jobs are queued (not counting running ones).

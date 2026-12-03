@@ -18,7 +18,8 @@
 //! the TMDB queue is worked off when it calls [`TestApp::drain_tmdb_queue`]
 //! (new entries are queued as they are placed, due retries when it drains),
 //! a rating sweep queues the stale Ratings when it calls
-//! [`TestApp::sweep_ratings`].
+//! [`TestApp::sweep_ratings`]. Or the test starts the real background worker
+//! ([`TestApp::spawn_tmdb_worker`]) and waits with [`TestApp::until_idle`].
 
 #![allow(dead_code)] // each test file uses a different part of the harness
 
@@ -64,6 +65,8 @@ pub struct TestApp {
     broker: BrokerSender,
     tasks: Arc<RecordedTasks>,
     listener: JoinHandle<()>,
+    /// The background TMDB worker, once [`TestApp::spawn_tmdb_worker`] ran.
+    worker: Mutex<Option<JoinHandle<()>>>,
     /// The eTag of the latest upload of each key.
     etags: Arc<Mutex<HashMap<String, String>>>,
 }
@@ -122,6 +125,7 @@ impl TestApp {
         TestApp {
             broker,
             listener,
+            worker: Mutex::new(None),
             tasks,
             etags,
             router: app.router(),
@@ -143,11 +147,15 @@ impl TestApp {
             tmdb,
             config,
             listener,
+            worker,
             tasks,
             etags,
             ..
         } = self;
         listener.abort();
+        if let Some(worker) = worker.into_inner().unwrap() {
+            worker.abort();
+        }
         // Keep the in-memory database alive while the old app goes away.
         let keep = app.database();
         drop(app);
@@ -333,6 +341,24 @@ impl TestApp {
     pub async fn drain_tmdb_queue_while<T>(&self, alongside: impl Future<Output = T>) -> T {
         let ((), answer) = tokio::join!(self.drain_tmdb_queue(), alongside);
         answer
+    }
+
+    /// Starts the TMDB queue's background worker, as `serve` does: from now
+    /// on it works off whatever is queued, without
+    /// [`drain_tmdb_queue`](Self::drain_tmdb_queue). Wait for it with
+    /// [`until_idle`](Self::until_idle).
+    pub fn spawn_tmdb_worker(&self) {
+        *self.worker.lock().unwrap() = Some(self.app.spawn_tmdb_worker());
+    }
+
+    /// Waits until every task of the asset server waits for something only
+    /// the test can give (a message, a held TMDB request): e.g. the
+    /// background worker has worked off the queue. Needs
+    /// `#[tokio::test(start_paused = true)]`: tokio's clock then moves only
+    /// when nothing is left to run (on the blocking pool, where the
+    /// database runs, neither), so this returns without real time passing.
+    pub async fn until_idle(&self) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
     /// One rating sweep: queues every Rating older than the maximum age

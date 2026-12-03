@@ -364,3 +364,29 @@ async fn after_a_restart_everything_still_due_is_queued_again_and_done() {
     );
     assert_eq!(movies[1]["rating"], json!(8.0));
 }
+
+/// The background worker, as `serve` runs it: nothing drains the queue but
+/// the worker itself; the test waits until the asset server is idle.
+#[tokio::test(start_paused = true)]
+async fn the_background_worker_looks_up_each_movie_as_it_is_placed() {
+    let app = one_at_a_time().await;
+    add_movies(&app);
+    app.spawn_tmdb_worker();
+
+    app.finish_transcode(MATRIX).await;
+    app.until_idle().await;
+    assert_eq!(app.get_json("/movies").await[0]["tmdb_id"], json!(603));
+
+    app.finish_transcode(ALIEN).await;
+    app.until_idle().await;
+    assert_eq!(app.get_json("/movies").await[0]["tmdb_id"], json!(348));
+    assert_eq!(
+        app.tmdb.asked(),
+        [
+            "search_movie The Matrix",
+            "movie 603",
+            "search_movie Alien",
+            "movie 348"
+        ]
+    );
+}

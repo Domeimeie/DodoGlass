@@ -30,3 +30,5 @@ unicode-normalization = "0.1"
 [dev-dependencies]
 http-body-util = "0.1.5"
 tower = { version = "0.5", features = ["util"] }
+# `start_paused`: `TestApp::until_idle` waits on tokio's paused clock.
+tokio = { version = "1.54.1", features = ["test-util"] }
