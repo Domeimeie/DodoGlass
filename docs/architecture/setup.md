@@ -16,8 +16,8 @@ go-task dev
 |---|---|---|
 | RustFS + Mosquitto | Docker, in the background (`infra:up` first) | `localhost:9000` (S3), `:9001` (web console), `:1883` (MQTT) |
 | Transcoder | native, in this terminal | |
-| Asset server | native, in this terminal | <http://127.0.0.1:8090/movies> |
-| Docs | native, in this terminal | <http://127.0.0.1:8001/architecture/> |
+| Asset server | native, in this terminal | <http://127.0.0.1:8090/> (start page with every endpoint) |
+| Docs | native, in this terminal | <http://127.0.0.1:8001/> |
 
 The three services start only after the infrastructure is up, and their log lines are prefixed
 (`[transcoder:serve-s3] …`, `[asset-server:serve] …`, `[docs:serve] …`). **Ctrl+C** stops the three
@@ -194,7 +194,8 @@ lands in *Needs review*. A file at the top level, like `sample.mp4` in step 4, b
 
 ### See the result
 
-Open in a browser or with `curl -s … | python3 -m json.tool`. There is no page at `/` itself (404):
+Open <http://127.0.0.1:8090/>: a start page that links every endpoint below. The endpoints answer
+JSON; open them in a browser or with `curl -s … | python3 -m json.tool`:
 
 | URL | Shows |
 |---|---|
@@ -263,7 +264,7 @@ All from the repository root:
 | A task fails with `412 Precondition Failed` | The video was replaced in `ingest` while it was being transcoded; the new upload has its own task |
 | `Task "asset-server:serve" does not exist` | Run it from the repository root, or `go-task serve` inside `application/asset-server/` |
 | Asset server: `cannot listen on 127.0.0.1:8090` | Another asset server is already running, or another program uses the port: stop it, or `--http-addr 127.0.0.1:8091` |
-| `http://127.0.0.1:8090` shows nothing / 404 | There is no page at `/`; open `/movies` or `/shows` |
+| `http://127.0.0.1:8090` does not answer | The asset server is not running: `go-task dev` (or `go-task asset-server:serve`) |
 | A Movie or Show has no description or poster | No `ASSETS_TMDB_API_KEY` (see step 6), or it is in `/admin/needs-review`: name or year differ from TMDB's |
 | `rating` is `null` | No Match yet (as above), or nobody has voted on TMDB yet |
 | A video does not appear at all | Its transcode is not complete yet or failed (transcoder log, `dodoglass/status`; a failed input stays in `ingest`), or its path did not fit: `/admin/unassigned-media-files` |

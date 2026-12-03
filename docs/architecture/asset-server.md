@@ -502,6 +502,9 @@ stay within SQL that SQLite and Postgres both accept (ADR 0002).
 
 ## API
 
+**Start page:** `GET /` is a small HTML page listing every endpoint, with links to those that take
+no parameters, so opening the server's address in a browser shows where to go.
+
 **Read API** (for the frontends, through the API backend):
 
 - Lists only entries that are not Hidden. Entries in Needs review are shown with the name and year

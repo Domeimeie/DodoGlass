@@ -3,6 +3,7 @@ docs_dir: architecture
 site_dir: site
 
 nav:
+  - Home: index.md
   - Architecture: architecture.md
   - Transcoder: transcoder.md
   - Asset server: asset-server.md

@@ -6,6 +6,7 @@
 mod admin;
 mod error;
 pub mod images;
+mod index;
 mod movies;
 mod shows;
 
@@ -38,6 +39,7 @@ impl FromRef<ApiState> for Matcher {
 
 pub fn router(state: ApiState) -> Router {
     Router::new()
+        .merge(index::routes())
         .merge(movies::routes())
         .merge(shows::routes())
         .nest("/admin", admin::routes())

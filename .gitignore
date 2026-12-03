@@ -1,1 +1,3 @@
 __pycache__/
+# Claude Code: agent worktrees (project settings in .claude/ stay tracked)
+.claude/worktrees/

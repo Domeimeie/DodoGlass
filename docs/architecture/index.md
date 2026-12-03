@@ -1,0 +1,26 @@
+# DodoGlass
+
+A self-hosted media platform: videos are uploaded, transcoded for streaming and listed in a catalogue
+of Movies and Shows with metadata from TMDB.
+
+## Start here
+
+| Page | For |
+|---|---|
+| [Setup](setup.md) | A new machine, and the **quick start** (`go-task dev`) |
+| [Architecture](architecture.md) | How the parts fit together; what is built and what is planned |
+| [Asset server](asset-server.md) | The catalogue: upload layout, how a video gets in, metadata, API |
+| [Transcoder](transcoder.md) | From upload to HLS and DASH |
+| [Infrastructure](infrastructure.md) | RustFS, Mosquitto, buckets, topics and event rules |
+| [Efficiency](efficiency.md) | Why the transcoder never stores a video on its own disk |
+
+## While `go-task dev` runs
+
+| Address | What |
+|---|---|
+| <http://127.0.0.1:8090/> | the asset server's start page, linking every endpoint |
+| <http://127.0.0.1:8001/> | this documentation |
+| <http://localhost:9001> | the RustFS web console (`rustfsadmin` / `rustfsadmin`) |
+
+Decisions are recorded as ADRs in `docs/adr/`, the project's vocabulary in `GLOSSARY.md` (both in
+the repository, not on this site).
