@@ -14,6 +14,22 @@ async fn spec(app: &TestApp) -> Value {
 }
 
 #[tokio::test]
+async fn api_docs_is_an_interactive_page_of_the_spec() {
+    let app = TestApp::start().await;
+
+    let (status, content_type, body) = app.get_bytes("/api-docs").await;
+    let page = String::from_utf8(body).unwrap();
+
+    assert_eq!(status, 200);
+    assert!(content_type.unwrap().starts_with("text/html"));
+    assert!(page.contains("@scalar/api-reference"), "Scalar: {page}");
+    assert!(
+        page.contains("/admin/unassigned-media-files/{id}/attach"),
+        "with the spec"
+    );
+}
+
+#[tokio::test]
 async fn the_spec_is_an_openapi_3_document() {
     let app = TestApp::start().await;
 
@@ -135,7 +151,9 @@ async fn every_route_is_in_the_spec_and_nothing_else() {
         .collect();
 
     assert!(routes.len() > 20, "found the routes: {routes:?}");
-    routes.retain(|route| !NOT_IN_SPEC.contains(&route.as_str()));
+    for route in NOT_IN_SPEC {
+        assert!(routes.remove(route), "{route} is served");
+    }
     let undocumented: Vec<_> = routes.difference(&documented).collect();
     let unrouted: Vec<_> = documented.difference(&routes).collect();
     assert!(

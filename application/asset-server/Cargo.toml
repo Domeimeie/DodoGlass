@@ -30,6 +30,7 @@ unicode-normalization = "0.1"
 # and utoipa-scalar must match utoipa and axum 0.8.
 utoipa = "=6.0.0"
 utoipa-axum = "=0.3.0"
+utoipa-scalar = { version = "=0.4.0", features = ["axum"] }
 
 [dev-dependencies]
 http-body-util = "0.1.5"

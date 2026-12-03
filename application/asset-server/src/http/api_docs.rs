@@ -7,6 +7,7 @@ use axum::http::header;
 use axum::routing::get;
 use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as Spec;
+use utoipa_scalar::{Scalar, Servable};
 
 /// What every path's annotations do not say: the title and the tags.
 #[derive(OpenApi)]
@@ -27,12 +28,16 @@ use utoipa::openapi::OpenApi as Spec;
 )]
 pub struct ApiDoc;
 
+/// `/openapi.json` and `/api-docs` (Scalar, its script from a CDN: the browser needs the internet).
 pub fn routes(spec: Spec) -> Router {
     let json = spec.to_json().expect("the OpenAPI document serialises");
-    Router::new().route(
-        "/openapi.json",
-        get(move || {
-            std::future::ready(([(header::CONTENT_TYPE, "application/json")], json.clone()))
-        }),
-    )
+    let page = Scalar::with_url("/api-docs", spec).title("DodoGlass asset server API");
+    Router::new()
+        .route(
+            "/openapi.json",
+            get(move || {
+                std::future::ready(([(header::CONTENT_TYPE, "application/json")], json.clone()))
+            }),
+        )
+        .merge(page)
 }
