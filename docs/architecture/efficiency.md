@@ -54,115 +54,68 @@ flowchart LR
     Up ==>|"signed PUT"| Final
 ```
 
-## 1. Input: streaming instead of downloading
+## Input: streaming, not downloading
 
-The transcoder never downloads the video. It signs a **presigned URL** for the object
-(`storage.rs`) and gives that URL to ffprobe and ffmpeg as their input. They talk to RustFS directly:
+The transcoder gives ffprobe and ffmpeg a **presigned URL** instead of the file. ffmpeg's HTTP
+reader asks for the byte ranges the demuxer needs next; data flows from the socket through a small
+read buffer into the decoder, and nothing accumulates. An MP4 without `+faststart` has its index at
+the *end*: ffmpeg reads the last bytes first, then seeks back (the test video was made this way;
+ffprobe needed 164 ms).
 
-- **Range requests.** ffmpeg's HTTP reader asks for byte ranges (`Range: bytes=…`) and only reads
-  what the demuxer needs next. Data flows from the socket through ffmpeg's small read buffer into
-  the decoder; nothing accumulates.
-- **The index at the end is no problem.** An MP4 written without `+faststart` has its index (`moov`)
-  *after* the 3 GB of media data. ffmpeg needs the index first. Over HTTP it simply asks for the last
-  bytes of the file, then seeks back to the start. The test video was made this way on purpose:
-  ffprobe found everything in 164 ms.
-- **Why not a pipe?** Streaming the object into `ffmpeg -i pipe:0` also avoids the disk, but a pipe
-  cannot seek. ffmpeg would have to read the whole file to reach the index at the end, and then
-  could not go back. It works for some files and fails for others. A URL works for all of them.
-
-| Approach | Disk | Memory | Works with index at the end |
+| Approach | Disk | Memory | Index at the end |
 |---|---|---|---|
-| Download, then transcode | 3 GB | small | yes |
-| Load into memory | 0 | 3 GB | yes |
-| Pipe (`-i pipe:0`) | 0 | small | **no** (cannot seek) |
-| **Presigned URL + range requests** | **0** | **small** | **yes** |
+| Download, then transcode | 3 GB | small | works |
+| Load into memory | 0 | 3 GB | works |
+| Pipe (`-i pipe:0`) | 0 | small | **fails**: a pipe cannot seek |
+| **Presigned URL + range requests** | **0** | **small** | **works** |
 
-Details that make it robust:
+Reconnects, the URL's lifetime, `If-Match` and redaction:
+[Transcoder](transcoder.md#inputs-and-outputs-in-buckets). RustFS honours `If-Match` on presigned
+GETs with ranges (tested).
 
-- `-reconnect 1 -reconnect_on_network_error 1`: if the connection drops, ffmpeg continues with a
-  range request where it stopped instead of failing the transcode.
-- The URL is valid for 12 h, because ffmpeg uses it for every request until the end of the transcode.
-- `If-Match: "<eTag>"` on every request: if the file is replaced in `ingest` during the transcode,
-  RustFS answers `412` and the task fails cleanly, instead of ffmpeg mixing two versions. (Tested:
-  RustFS honours `If-Match` on presigned GETs, also with ranges.)
-- The URL is a secret until it expires. It is redacted in every log line (`?<signature redacted>`).
+## Output: streaming, not caching
 
-## 2. Output: streaming instead of caching
+ffmpeg PUTs each file to the transcoder's endpoint on `127.0.0.1`, which signs it into `final`
+(S3 requires signed requests; ffmpeg cannot sign).
 
-ffmpeg's HLS and DASH muxers write their files over HTTP with `-method PUT`. S3 requires every
-request to be signed, which ffmpeg cannot do, so the transcoder runs a small HTTP endpoint on
-`127.0.0.1` (`upload.rs`): ffmpeg PUTs each segment there, and the transcoder stores it in `final`.
+- **Bounded memory:** one segment (4 s of video, a few MB) at a time, however long the video.
+  Segments only pile up if the bucket is slower than ffmpeg.
+- **No temporary files** to write, upload and delete.
+- **Available earlier:** segments are in the bucket seconds after ffmpeg made them.
+- **No half-written files:** an S3 object appears only once its upload is complete.
 
-- **Bounded memory.** One segment is held while it is uploaded: 4 s of video, a few MB, however long
-  the video is. ffmpeg does not wait for the reply, so segments only pile up if the bucket is slower
-  than ffmpeg produces them.
-- **No disk.** There are no temporary files to write, wait for, upload and delete.
-- **Available earlier.** Segments are in the bucket seconds after ffmpeg produced them, not after
-  the whole transcode.
-- **No half-written files.** An object in S3 only appears once its upload is complete, so nobody can
-  read a partial segment or manifest.
-- **Errors are not lost.** Failed uploads are counted per job; a job with one fails, even if ffmpeg
-  carried on.
+## No unnecessary work
 
-## 3. No unnecessary work
-
-- **The input bucket does not grow.** A transcoded original is deleted from `ingest`,
-  conditionally on its eTag, so a newer upload with the same name is never lost
-  ([details](transcoder.md#duplicates-and-replacing)). `ingest` only holds what is still waiting.
-- **One task per video at a time.** Two quick uploads of the same name don't transcode in parallel
-  and overwrite each other; the second waits for the first.
-- **A dead transcoder's work is not lost.** The asset server restarts its jobs on another
-  transcoder (ADR 0008); an identical re-upload is transcoded again, since the transcoder keeps no
-  record of what it did.
-- **Filtering at the source.** The bucket's event rule only fires for `.mp4`, `.mov` and `.mkv`.
-  Other uploads produce no message at all, so nothing wakes up for them. The transcoder checks again
-  (case-insensitive).
-- **One decode for all qualities.** Each ffmpeg run decodes the input once and splits it into the
-  five renditions (`split` filter), instead of decoding once per rendition.
-
-## 4. Messaging: no polling, no buffering
-
-- **Push instead of polling.** The mock PubSub looks into a folder every 500 ms. Over MQTT the
-  transcoder waits on its connection; the broker wakes it when an event arrives. Idle cost: 0 CPU
-  ticks in 10 s.
-- **The broker holds the queue, not the worker.** The worker connects with **Receive Maximum =
-  slots** and acknowledges a message only when its task is finished. The broker never sends more
-  unfinished work than the worker has slots, so waiting events stay in the broker instead of piling
-  up in a busy worker's memory.
-- **Scaling out** is starting another transcoder: all of them subscribe to the shared subscription
-  `$share/transcoders/dodoglass/ingest`, and the broker gives each event to one of them. (By the MQTT
-  5 spec; measured here with one worker only. Mosquitto assigns members in turn, so an event can wait
-  for a busy worker while another is idle. See
-  [what has not been tested](transcoder.md#the-mqtt-backend).)
-- **Parse only what is needed.** An S3 event is ~2 KB of JSON, mostly request headers. serde reads
-  the four fields used (bucket, key, size, eTag) and skips the rest without building it in memory.
-- **Status in steps, never blocking.** Progress is published at 25 / 50 / 75 %, not on every frame.
-  It never waits for the broker (`try_publish`): a slow broker cannot stall a transcode.
-
-## 5. The service itself
-
-- **Rust orchestrates, ffmpeg works.** The service only starts processes, moves segments and talks
-  MQTT: 42 MB of memory, 3 threads when idle, a 15 MB binary.
-- **async I/O (tokio).** Reading ffmpeg's output, MQTT and the uploads all run on a few threads
-  without blocking each other.
+- **`ingest` does not grow:** a transcoded input is deleted, conditionally on its eTag
+  ([details](transcoder.md#duplicates-and-replacing)).
+- **One task per video at a time:** a second upload of the same key waits instead of transcoding in
+  parallel.
+- **Filtering at the source:** the event rule fires only for `.mp4`, `.mov` and `.mkv`; nothing
+  wakes up for other uploads. The transcoder checks again, case-insensitively.
+- **One decode for all renditions** (`split` filter).
+- **Push, not polling:** over MQTT the transcoder waits on its socket (0 CPU ticks in 10 s idle);
+  only the mock polls a folder.
+- **The broker holds the queue,** not the worker ([Slots](transcoder.md#slots)); scaling out is
+  starting another transcoder in the shared subscription (measured with one worker only, see
+  [the MQTT backend](transcoder.md#the-mqtt-backend)).
+- **Parse only what is needed:** of a ~2 KB S3 event, serde reads bucket, key, size and eTag and
+  skips the rest.
+- **Status in steps, never blocking:** at 25 / 50 / 75 %, with `try_publish`.
+- **Rust orchestrates, ffmpeg works:** the service starts processes, moves segments and talks MQTT
+  on a few tokio threads: 42 MB, 3 threads idle, a 15 MB binary.
 
 ## What still costs
-
-Honest limits, measured, with what would improve them:
 
 | Cost | Why | Improvement |
 |---|---|---|
 | **The input is read twice** (6.0 GB sent for a 3 GB file) and decoded twice | HLS and DASH are two ffmpeg runs | One run that writes **CMAF** (fragmented MP4) segments once, with an HLS playlist and a DASH manifest pointing at the same files (`-f dash -hls_playlist 1`). This halves reads, decoding, encoding *and* storage. Players need fMP4 HLS support (all current ones have it) |
 | ~2 GB memory per ffmpeg run | Five x264 encoders with lookahead, many threads | Fewer threads per run (`-threads`), a shorter lookahead, or fewer parallel tasks (`-t`). It does not grow with file size, so it can be planned for |
 | An identical file uploaded with another tool is transcoded again | The multipart eTag depends on the part size | Store a content checksum (e.g. `x-amz-checksum-sha256`) and compare that |
-| Development credentials | `rustfsadmin`, anonymous MQTT | Real secrets from the environment, broker with login and TLS |
 
 ## How it was measured
 
-On a separate, throwaway RustFS + Mosquitto stack (so no other transcoder took the job), with the
-release build:
-
-From the repository root:
+On a separate, throwaway RustFS + Mosquitto stack (so no other transcoder took the job), release
+build, from the repository root:
 
 ```bash
 # test video: 5 min 1080p, 80 Mbit/s, no +faststart (index at the end)
