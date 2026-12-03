@@ -304,7 +304,7 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use clap::CommandFactory;
+    use clap::{CommandFactory, FromArgMatches};
 
     use super::*;
 
@@ -318,6 +318,30 @@ mod tests {
         "--s3-secret-key",
         "secret",
     ];
+
+    /// Parses `args` as `main` does, with `env` as the environment instead
+    /// of the process's (so no test reads or changes it). A setting from
+    /// `env` goes in as its flag, before `args`, so that a flag wins.
+    fn parse_with_env(args: &[&str], env: &[(&str, &str)]) -> Result<Cli, clap::Error> {
+        let command = Cli::command();
+        let from_env: Vec<String> = command
+            .get_arguments()
+            .filter_map(|arg| {
+                let name = arg.get_env()?;
+                let (_, value) = env.iter().find(|(n, _)| name == *n)?;
+                Some(format!("--{}={value}", arg.get_long()?))
+            })
+            .collect();
+        let command = command
+            .mut_args(|arg| arg.env(None))
+            .args_override_self(true);
+        let args = args[..1]
+            .iter()
+            .map(|a| a.to_string())
+            .chain(from_env)
+            .chain(args[1..].iter().map(|a| a.to_string()));
+        Cli::from_arg_matches(&command.try_get_matches_from(args)?)
+    }
 
     /// The environment variable and default of setting `id`.
     fn env_and_default(id: &str) -> (String, String) {
@@ -368,12 +392,12 @@ mod tests {
         assert_eq!(asset_server::queue::TMDB_RATE, 20);
         let mut args = REQUIRED.to_vec();
         args.extend(["--tmdb-concurrency", "2", "--tmdb-rate", "5"]);
-        let cli = Cli::try_parse_from(args).unwrap();
+        let cli = parse_with_env(&args, &[]).unwrap();
         assert_eq!((cli.tmdb_concurrency, cli.tmdb_rate), (2, 5));
         for bad in [["--tmdb-rate", "0"], ["--tmdb-concurrency", "0"]] {
             let mut args = REQUIRED.to_vec();
             args.extend(bad);
-            assert!(Cli::try_parse_from(args).is_err(), "{bad:?}");
+            assert!(parse_with_env(&args, &[]).is_err(), "{bad:?}");
         }
     }
 
@@ -383,7 +407,7 @@ mod tests {
             env_and_default("mqtt_session_expiry"),
             ("ASSETS_MQTT_SESSION_EXPIRY".into(), "1d".into())
         );
-        let cli = Cli::try_parse_from(REQUIRED).unwrap();
+        let cli = parse_with_env(&REQUIRED, &[]).unwrap();
         assert_eq!(cli.mqtt_session_expiry, Duration::from_secs(86_400));
     }
 
@@ -391,34 +415,47 @@ mod tests {
     fn there_is_no_tmdb_interval_any_more() {
         let mut args = REQUIRED.to_vec();
         args.extend(["--tmdb-interval", "10"]);
-        assert!(Cli::try_parse_from(args).is_err());
+        assert!(parse_with_env(&args, &[]).is_err());
     }
 
     #[test]
     fn the_rating_settings_can_be_given_as_flags() {
         let mut args = REQUIRED.to_vec();
         args.extend(["--rating-max-age", "36h", "--rating-sweep-interval", "15m"]);
-        let cli = Cli::try_parse_from(args).unwrap();
+        let cli = parse_with_env(&args, &[]).unwrap();
         assert_eq!(cli.rating_max_age, Duration::from_secs(36 * 3600));
         assert_eq!(cli.rating_sweep_interval, Duration::from_secs(15 * 60));
     }
 
     #[test]
     fn the_rating_settings_can_be_given_as_environment_variables() {
-        // SAFETY: no other test of this binary reads these two variables
-        // without giving the setting as a flag (which wins over them).
-        unsafe {
-            std::env::set_var("ASSETS_RATING_MAX_AGE", "3d");
-            std::env::set_var("ASSETS_RATING_SWEEP_INTERVAL", "2h");
-        }
-        let cli = Cli::try_parse_from(REQUIRED);
-        unsafe {
-            std::env::remove_var("ASSETS_RATING_MAX_AGE");
-            std::env::remove_var("ASSETS_RATING_SWEEP_INTERVAL");
-        }
-        let cli = cli.unwrap();
+        let env = [
+            ("ASSETS_RATING_MAX_AGE", "3d"),
+            ("ASSETS_RATING_SWEEP_INTERVAL", "2h"),
+        ];
+        let cli = parse_with_env(&REQUIRED, &env).unwrap();
         assert_eq!(cli.rating_max_age, Duration::from_secs(3 * 24 * 3600));
         assert_eq!(cli.rating_sweep_interval, Duration::from_secs(2 * 3600));
+    }
+
+    #[test]
+    fn a_flag_wins_over_its_environment_variable() {
+        let mut args = REQUIRED.to_vec();
+        args.extend(["--rating-max-age", "36h"]);
+        let cli = parse_with_env(&args, &[("ASSETS_RATING_MAX_AGE", "3d")]).unwrap();
+        assert_eq!(cli.rating_max_age, Duration::from_secs(36 * 3600));
+    }
+
+    #[test]
+    fn required_settings_can_come_from_the_environment() {
+        let env = [
+            ("ASSETS_S3_ENDPOINT", "http://s3:9000"),
+            ("ASSETS_S3_ACCESS_KEY", "key"),
+            ("ASSETS_S3_SECRET_KEY", "secret"),
+        ];
+        let cli = parse_with_env(&["asset-server"], &env).unwrap();
+        assert_eq!(cli.s3_endpoint, "http://s3:9000");
+        assert!(parse_with_env(&["asset-server"], &[]).is_err());
     }
 
     #[test]
@@ -426,7 +463,7 @@ mod tests {
         for bad in ["0s", "soon", "7"] {
             let mut args = REQUIRED.to_vec();
             args.extend(["--rating-max-age", bad]);
-            assert!(Cli::try_parse_from(args).is_err(), "{bad}");
+            assert!(parse_with_env(&args, &[]).is_err(), "{bad}");
         }
     }
 }
