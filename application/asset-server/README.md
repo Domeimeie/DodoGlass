@@ -83,9 +83,25 @@ Other tasks (from this folder): `go-task test`, `go-task lint`, `go-task fmt`, `
 | `reconcile.rs` | Manifests of every Media file in `final` → Missing, or Ready again; never places. At startup and periodically |
 | `queue/` | The TMDB queue (ADR 0007): jobs by priority, one per entry (`mod.rs`); the worker that works it off, fills it from the catalogue at startup and runs the rating sweep (`worker.rs`); the rate limiter every TMDB request goes through, and `Limited`, a `Tmdb` behind it as an admin's or a queued job's (`limiter.rs`) |
 | `matcher/` | TMDB lookups for new Movies and Shows (strict Match, Needs review, retries with backoff, 429 queued again), Seasons and Episodes of matched Shows by number, image download (`mod.rs`); one queue job: whatever is due for one entry (`jobs.rs`); fetching a stale Rating (`ratings.rs`); the lookups an admin asks for: picking a Match, refresh, attaching to a new Movie or Show from a TMDB id (`admin.rs`) |
-| `http/` | axum routes, one module per part of the API (`movies.rs`, `shows.rs`, `images.rs`), merged in `mod.rs`. Handlers take `State<Catalogue>`, or `State<Matcher>` for what needs TMDB (both from `ApiState`; that Matcher's requests go ahead of queued jobs). The admin API is `http/admin/` (`media_files.rs`, `hidden.rs`, `review.rs`, `unassigned.rs`, `corrections.rs`: Match, refresh, edit and unlock), nested under `/admin`: add a module there and merge its `routes()` (paths relative to `/admin`) in `admin/mod.rs` |
+| `http/` | axum routes, one module per part of the API (`index.rs`: the start page, `movies.rs`, `shows.rs`, `images.rs`), merged in `mod.rs`; the API reference (`api_docs.rs`: `/openapi.json`, `/api-docs`). Handlers take `State<Catalogue>`, or `State<Matcher>` for what needs TMDB (both from `ApiState`; that Matcher's requests go ahead of queued jobs). The admin API is `http/admin/` (`media_files.rs`, `hidden.rs`, `jobs.rs`, `review.rs`, `unassigned.rs`, `corrections.rs`: Match, refresh, edit and unlock), nested under `/admin`: add a module there and merge its `routes()` (paths relative to `/admin`) in `admin/mod.rs` |
 | `app.rs` | Builds everything (one queue, one limiter, the admin's Matcher and the worker's); used by `main.rs` and by the tests |
 | `db.rs`, `migrations/` | SQLite connection, portable-SQL migrations (ADR 0002) |
+
+## Documenting an endpoint
+
+The API reference (`/api-docs`, `/openapi.json`) is generated from the handlers with
+[utoipa](https://docs.rs/utoipa). A new endpoint:
+
+1. Annotate the handler with `#[utoipa::path(method, path = "...", tag = "...", params(...),
+   request_body = ..., responses(...))]`: every status it answers, errors as `body = ErrorBody`.
+   Its doc comment's first line is the summary: one line, in the glossary's terms.
+2. Register it with `.routes(routes!(handler))` on the module's `OpenApiRouter`, one `routes!` per
+   path (handlers of the same path together). A plain `.route(...)` is served but not documented.
+3. Derive `ToSchema` on the types it takes and answers (`#[schema(as = Name)]` for a glossary
+   name, `example = json!(...)` on request bodies).
+
+`tests/api_reference.rs` fails for a route missing from the reference (it reads the router's
+routes).
 
 ## Writing a scenario test
 

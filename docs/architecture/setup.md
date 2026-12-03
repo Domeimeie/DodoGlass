@@ -16,7 +16,7 @@ go-task dev
 |---|---|---|
 | RustFS + Mosquitto | Docker, in the background (`infra:up` first) | `localhost:9000` (S3), `:9001` (web console), `:1883` (MQTT) |
 | Transcoder | native, in this terminal | |
-| Asset server | native, in this terminal | <http://127.0.0.1:8090/> (start page with every endpoint) |
+| Asset server | native, in this terminal | <http://127.0.0.1:8090/> (start page), <http://127.0.0.1:8090/api-docs> (API reference) |
 | Docs | native, in this terminal | <http://127.0.0.1:8001/> |
 
 The three services start only after the infrastructure is up, and their log lines are prefixed
@@ -194,22 +194,12 @@ lands in *Needs review*. A file at the top level, like `sample.mp4` in step 4, b
 
 ### See the result
 
-Open <http://127.0.0.1:8090/>: a start page that links every endpoint below. The endpoints answer
-JSON; open them in a browser or with `curl -s … | python3 -m json.tool`:
-
 | URL | Shows |
 |---|---|
-| `/movies`, `/movies/<id>` | Movies with description, imdbID, poster, Rating and their Media files (manifests) |
-| `/shows` | Shows with description, imdbID, poster and Rating; **no files**: those belong to Episodes |
-| `/shows/<id>/seasons` | the Seasons of a Show |
-| `/shows/<id>/seasons/<n>/episodes` | the Episodes with name, description, still, air date, Rating and their Media files |
-| `/images/<image>` | a poster or still; `<image>` is the `image` field, e.g. `posters/….jpg` |
-| `/admin/needs-review` | Movies and Shows without a certain Match, with candidates |
-| `/admin/unassigned-media-files` | uploads that did not fit the layout, with the reason |
-| `/admin/media-files?state=missing` | Media files whose output vanished from `final` (or is being replaced by a re-upload) |
-| `/admin/hidden` | Hidden Movies, Shows, Seasons and Episodes (no Ready Media file), with the ids deleting them takes |
-| `/admin/jobs`, `/admin/jobs?state=queued,running` | Transcode jobs: every upload, its state, worker, attempt and last error |
-| `/admin/jobs?state=failed` | uploads whose three attempts failed; `curl -X POST …/admin/jobs/<id>/restart` tries again |
+| <http://127.0.0.1:8090/> | the start page: links to the lists (Movies, Shows, Needs review, Unassigned, Missing, Hidden, Transcode jobs) |
+| <http://127.0.0.1:8090/api-docs> | the API reference: every endpoint with its parameters, bodies and answers; try them out there |
+
+The endpoints answer JSON; open them in a browser or with `curl -s … | python3 -m json.tool`.
 
 The **Rating** is in `rating` (TMDB's score, 0–10), `votes` and `rating_updated_at` (when it was
 fetched) of each Movie, Show and Episode; all three are `null` until the entry has a Match. It is

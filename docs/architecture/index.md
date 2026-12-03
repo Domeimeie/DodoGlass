@@ -18,7 +18,8 @@ of Movies and Shows with metadata from TMDB.
 
 | Address | What |
 |---|---|
-| <http://127.0.0.1:8090/> | the asset server's start page, linking every endpoint |
+| <http://127.0.0.1:8090/> | the asset server's start page |
+| <http://127.0.0.1:8090/api-docs> | the asset server's API reference |
 | <http://127.0.0.1:8001/> | this documentation |
 | <http://localhost:9001> | the RustFS web console (`rustfsadmin` / `rustfsadmin`) |
 

@@ -515,32 +515,22 @@ stay within SQL that SQLite and Postgres both accept (ADR 0002).
 
 ## API
 
-**Start page:** `GET /` is a small HTML page listing every endpoint, with links to those that take
-no parameters, so opening the server's address in a browser shows where to go.
+**Reference:** `GET /api-docs` (on the development setup <http://127.0.0.1:8090/api-docs>) lists
+every endpoint with its parameters, bodies, answers and status codes, and tries them out. It is
+generated from the handlers (OpenAPI, also at `GET /openapi.json`), and a test fails for a route
+missing from it. `GET /` is a start page linking it and the lists. What the reference does not say:
 
-**Read API** (for the frontends, through the API backend):
+| Part | Who uses it | What it shows |
+|---|---|---|
+| Read API (`/movies`, `/shows/…`, `/images/…`) | the frontends, through the API backend | only entries that are not Hidden, and only Ready Media files: viewers see what plays |
+| Admin API (`/admin/…`) | an admin, until the admin frontend exists | everything, Hidden and Missing included, plus Transcode jobs: what needs fixing |
 
-- Lists only entries that are not Hidden. Entries in Needs review are shown with the name and year
-  from the folder, so a movie can be watched before its metadata is fixed.
-- Movies, Shows and Episodes carry their Rating: `rating` (number or `null`), `votes` (integer or
-  `null`) and `rating_updated_at` (timestamp or `null`).
-- Per Media file (Ready ones only): its Label, whether it is the default (the stored default, or
-  the oldest Ready one while that is Missing), and the **manifest keys**
-  (`final/<id>/hls/master.m3u8`, `final/<id>/dash/manifest.mpd`). Delivering the streams is the
-  Playback service's job.
-- `GET /images/<key>` streams an image from `assets`.
-
-**Admin API** under `/admin/...`: Transcode jobs (below), list Needs review and Unassigned media
-files, list Missing Media files (`?state=missing`, the only state filter), pick a Match, edit fields (which locks them; the
-Rating cannot be edited or locked), attach an Unassigned media file, set the Default media file,
-rename a Label, remove a Media file (which hands the default over for good), list and delete Hidden
-entries, refresh.
-
-| Jobs | |
-|---|---|
-| `GET /admin/jobs?state=failed,queued` | jobs in those states (`queued`, `running`, `done`, `failed`, `closed`; all without `state`), most recently changed first; 400 for another state |
-| `GET /admin/jobs/{id}` | `{"id", "key", "state", "worker", "attempt", "restarts", "last_error", "created_at", "updated_at"}`; 404 if unknown |
-| `POST /admin/jobs/{id}/restart` | a new round of attempts; answers the job (Queued, or Closed if the upload is gone); 409 if Running or Done |
+- Entries in Needs review are listed with the name and year from the folder, so a movie can be
+  watched before its metadata is fixed.
+- Per Media file, the read API gives the **manifest keys** (`final/<id>/hls/master.m3u8`,
+  `final/<id>/dash/manifest.mpd`), not streams: delivering them is the Playback service's job.
+- The admin API has no authentication: it is reachable from localhost only (see
+  [Open points](#open-points)).
 
 ## Changes outside the asset server
 
