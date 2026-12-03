@@ -47,13 +47,15 @@ async fn attach(
     Path(id): Path<String>,
     Json(to): Json<AttachBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let attached = match to {
-        AttachBody::Existing(to) => catalogue.attach(&id, to).await?,
+    let label = match to {
+        AttachBody::Existing(to) => match catalogue.attach(&id, to).await? {
+            Attached::Attached { label } => label,
+            Attached::NoSuchMediaFile => {
+                return Err(ApiError::not_found("no such unassigned media file"));
+            }
+            Attached::NoSuchTarget => return Err(ApiError::not_found("no such movie or episode")),
+        },
         AttachBody::New(to) => matcher.attach_new(&id, to).await?.map_err(failure)?,
     };
-    match attached {
-        Attached::Attached { label } => Ok(Json(json!({ "id": id, "label": label }))),
-        Attached::NoSuchMediaFile => Err(ApiError::not_found("no such unassigned media file")),
-        Attached::NoSuchTarget => Err(ApiError::not_found("no such movie or episode")),
-    }
+    Ok(Json(json!({ "id": id, "label": label })))
 }

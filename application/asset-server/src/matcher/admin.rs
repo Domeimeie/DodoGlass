@@ -25,8 +25,10 @@ pub enum AttachNew {
     },
 }
 
-/// What came of an admin's lookup: done, or why not.
-pub type Corrected = std::result::Result<(), CorrectionFailed>;
+/// What came of an admin's lookup: done (with what it gave, if anything), or
+/// why not. Infrastructure errors (database, storage) are the `anyhow::Error`
+/// around it.
+pub type Corrected<T = ()> = std::result::Result<T, CorrectionFailed>;
 
 /// Why an admin's lookup was not done.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +49,23 @@ impl From<LookupError> for CorrectionFailed {
             LookupError::Retry(e) | LookupError::RateLimited(e) => CorrectionFailed::Unavailable(e),
             LookupError::Review(e) => CorrectionFailed::Rejected(e),
         }
+    }
+}
+
+fn no_such_media_file<T>() -> Corrected<T> {
+    Err(CorrectionFailed::NotFound(
+        "no such unassigned media file".into(),
+    ))
+}
+
+/// The Label an attached Media file got there.
+fn label_of(attached: Attached) -> Corrected<String> {
+    match attached {
+        Attached::Attached { label } => Ok(label),
+        Attached::NoSuchMediaFile => no_such_media_file(),
+        Attached::NoSuchTarget => Err(CorrectionFailed::NotFound(
+            "no such movie or episode".into(),
+        )),
     }
 }
 
@@ -114,15 +133,11 @@ impl Matcher {
 
     /// Attaches the Unassigned media file `id` to a new Movie, or an Episode
     /// of a new Show, created from TMDB (with that as its Match). The Show's
-    /// Seasons and Episodes are looked up by number at once. `Err` when TMDB
-    /// refuses or is unavailable: nothing is created or attached then.
-    pub async fn attach_new(
-        &self,
-        id: &str,
-        to: AttachNew,
-    ) -> Result<Result<Attached, CorrectionFailed>> {
+    /// Seasons and Episodes are looked up by number at once. Gives its Label;
+    /// when TMDB refuses or is unavailable, nothing is created or attached.
+    pub async fn attach_new(&self, id: &str, to: AttachNew) -> Result<Corrected<String>> {
         if !self.catalogue.is_unassigned_media_file(id).await? {
-            return Ok(Ok(Attached::NoSuchMediaFile));
+            return Ok(no_such_media_file());
         }
         match to {
             AttachNew::NewMovie { tmdb_id } => {
@@ -130,7 +145,9 @@ impl Matcher {
                     Ok(found) => found,
                     Err(e) => return Ok(Err(e.into())),
                 };
-                Ok(Ok(self.catalogue.attach_to_new_movie(id, found).await?))
+                Ok(label_of(
+                    self.catalogue.attach_to_new_movie(id, found).await?,
+                ))
             }
             AttachNew::NewEpisode {
                 tmdb_id,
@@ -148,7 +165,7 @@ impl Matcher {
                 if let Some(show_id) = show_id {
                     self.look_up_parts_of(show_id).await?;
                 }
-                Ok(Ok(attached))
+                Ok(label_of(attached))
             }
         }
     }
