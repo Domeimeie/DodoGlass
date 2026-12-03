@@ -27,19 +27,13 @@ Setting it up: [Setup](setup.md). Files: `infra/`.
 ## Data flow
 
 ```mermaid
-flowchart LR
-    User([upload]) -->|S3 PUT| Ingest
-    subgraph RustFS
-        Ingest[("ingest")]
-        Final[("final")]
-    end
-    Ingest -.->|"event, only<br/>.mp4 .mov .mkv"| Broker{{Mosquitto}}
-    Broker --> T[Transcoder]
-    Broker --> A[Asset server]
-    T -->|"job events"| Broker
-    A -->|"restarts"| Broker
+flowchart TB
+    User([upload]) -->|S3 PUT| Ingest[("ingest")]
+    Ingest -.->|"event: .mp4 .mov .mkv"| Broker{{Mosquitto}}
+    Broker <-->|"uploads, restarts,<br/>job events"| T[Transcoder]
+    Broker <-->|"uploads, job events,<br/>restarts"| A[Asset server]
     Ingest -->|video| T
-    T -->|"HLS + DASH"| Final
+    T -->|"HLS + DASH"| Final[("final")]
 ```
 
 Every topic the system uses:

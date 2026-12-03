@@ -76,9 +76,9 @@ sequenceDiagram
     participant B as Broker
     participant A as Asset server
     participant T as Other transcoder
-    B-)A: dodoglass/workers/w1: empty (last will)
-    Note over A: jobs Running on w1:<br/>upload still in ingest?
-    A-)T: dodoglass/transcode: {bucket, key, etag}
+    B-)A: workers/w1 empty<br/>(last will)
+    Note over A: w1's Running jobs:<br/>upload still there?
+    A-)T: dodoglass/transcode
     T-)A: accepted (dodoglass/jobs)
 ```
 
@@ -202,15 +202,17 @@ rate limiter (ADR 0007): indexing new uploads is never held up by Ratings, and n
 server can exceed TMDB's limits on its own.
 
 ```mermaid
-flowchart TB
-    P1["1. new: placed entries,<br/>a matched Show's children"] --> W
-    P2["2. retry: backoff over,<br/>or HTTP 429"] --> W
-    P3["3. Rating: the sweep"] --> W
-    W["worker"] --> L["rate limiter"]
-    Admin["admin action"] -->|"goes first"| L
-    L --> TMDB(["TMDB: API + images"])
+flowchart LR
+    P1["1. new"] --> W["worker"]
+    P2["2. retry"] --> W
+    P3["3. Rating"] --> W
+    W --> L["rate<br/>limiter"]
+    Admin["admin<br/>action"] -->|"first"| L
+    L --> TMDB(["TMDB"])
 ```
 
+- **Priorities:** *new* (entries just placed, a matched Show's Seasons and Episodes), *retry*
+  (backoff over after an outage, or a 429), *Rating* (the sweep).
 - **One job per entry** (Movie, Show, Season, Episode); queuing it again keeps one job at the higher
   priority. First in, first out within a priority, so a large import is indexed in upload order.
 - **A job decides at run time**, from the catalogue: look the entry up if it is new or its retry is

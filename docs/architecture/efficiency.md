@@ -37,21 +37,15 @@ What the numbers show:
 ## The data path
 
 ```mermaid
-flowchart LR
-    subgraph Storage["RustFS"]
-        Ingest[("ingest/<br/>movie.mp4  3 GB")]
-        Final[("final/movie-bdc80faa/<br/>hls/ dash/")]
+flowchart TB
+    Ingest[("ingest: movie.mp4, 3 GB")]
+    subgraph Host["transcoder host: no video on disk"]
+        Svc["transcoder, 42 MB"] -->|"presigned URL"| FF["ffmpeg"]
+        FF ==>|"PUT each segment"| Up["upload endpoint<br/>127.0.0.1"]
     end
-    subgraph Host["transcoder host (no video on disk)"]
-        Svc["transcoder<br/>42 MB"]
-        FF["ffmpeg"]
-        Up["upload endpoint<br/>127.0.0.1"]
-    end
-    Ingest -. "event (MQTT): bucket + key + eTag" .-> Svc
-    Svc -->|"presigned URL"| FF
-    Ingest ==>|"HTTP range requests<br/>streamed while encoding"| FF
-    FF ==>|"PUT each segment<br/>(a few MB)"| Up
-    Up ==>|"signed PUT"| Final
+    Ingest -.->|"MQTT event:<br/>bucket, key, eTag"| Svc
+    Ingest ==>|"range requests,<br/>while encoding"| FF
+    Up ==>|"signed PUT"| Final[("final: hls/, dash/")]
 ```
 
 ## Input: streaming, not downloading
