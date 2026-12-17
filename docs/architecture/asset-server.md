@@ -118,6 +118,9 @@ stateDiagram-v2
 - **No transcoder registered:** nothing is published; the jobs go out a minute or two after one
   registers. **Broker away:** nothing is decided until it is back.
 
+**Job events for an unknown job** (the asset server missed its upload) open it: `accepted` as Running,
+`completed` as Done, `failed` as its first attempt, which is then restarted or Closed as usual.
+
 Uploads whose job is not Done are not in the read API; admins see them in `GET /admin/jobs`.
 
 ### Placement

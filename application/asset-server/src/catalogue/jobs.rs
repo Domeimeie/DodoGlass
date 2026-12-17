@@ -7,6 +7,7 @@
 //! | `accepted` | Running on that worker |
 //! | `completed` | Done (the caller places the Media file) |
 //! | `failed`, or the worker is gone | restarted while attempts are left, else Failed |
+//! | a job event for an unknown job | opens it in the state the event says, as if its upload had been seen |
 //! | restart | Queued, next attempt; Closed if the upload is gone |
 //! | published again, its message was lost | still Queued, same attempt |
 //!
@@ -419,9 +420,11 @@ impl Catalogue {
             .await
     }
 
-    /// `worker`'s attempt at job `id` failed. Only counts while the job is
-    /// Running on that worker for that version. Returns the restart that is
-    /// due, if attempts are left; otherwise the job is now Failed.
+    /// `worker`'s attempt at job `id` failed. For a known job it only counts
+    /// while that is Running on that worker for that version; for an unknown
+    /// one (its `accepted` was missed) it is the first attempt. Returns the
+    /// restart that is due, if attempts are left; otherwise the job is now
+    /// Failed.
     pub async fn job_failed(
         &self,
         id: &str,
@@ -433,16 +436,22 @@ impl Catalogue {
         let now = self.clock.now_ms();
         self.db
             .run(move |conn| {
-                conn.transaction(|conn| match find(conn, &id)? {
-                    Some(row)
-                        if row.state() == JobState::Running
-                            && row.etag == input.etag
-                            && row.worker.as_deref() == Some(&worker) =>
-                    {
-                        attempt_ended(conn, &row, Cause::Failed(error), now)
+                conn.transaction(|conn| {
+                    if find(conn, &id)?.is_none() {
+                        let on = Some((worker.as_str(), None));
+                        open(conn, &id, &input, None, JobState::Running, on, now)?;
                     }
-                    Some(row) => release(conn, &row, &worker).map(|()| None),
-                    None => Ok(None),
+                    match find(conn, &id)? {
+                        Some(row)
+                            if row.state() == JobState::Running
+                                && row.etag == input.etag
+                                && row.worker.as_deref() == Some(&worker) =>
+                        {
+                            attempt_ended(conn, &row, Cause::Failed(error), now)
+                        }
+                        Some(row) => release(conn, &row, &worker).map(|()| None),
+                        None => Ok(None),
+                    }
                 })
             })
             .await

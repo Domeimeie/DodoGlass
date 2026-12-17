@@ -738,6 +738,41 @@ async fn an_admin_cannot_restart_a_running_or_done_job() {
     assert!(app.published_tasks().is_empty());
 }
 
+// --- failed for a job nobody has heard of ------------------------------------
+
+#[tokio::test]
+async fn failed_for_an_unknown_job_counts_as_its_first_attempt_once() {
+    let app = TestApp::start().await;
+    app.upload_without_event(MATRIX).await; // the asset server was away
+
+    app.fail(MATRIX, WORKER, "boom").await;
+
+    let restarted = job(&app).await;
+    assert_eq!(restarted["key"], MATRIX);
+    assert_eq!(restarted["state"], "queued");
+    assert_eq!(restarted["attempt"], 2);
+    assert_eq!(restarted["last_error"], "boom");
+    assert_eq!(app.published_tasks().len(), 1);
+
+    app.fail(MATRIX, WORKER, "boom").await; // the same message again
+    assert_eq!(job(&app).await, restarted);
+    assert_eq!(app.published_tasks().len(), 1);
+}
+
+#[tokio::test]
+async fn failed_for_an_unknown_job_whose_upload_is_gone_closes_it() {
+    let app = TestApp::start().await;
+    app.upload_without_event(MATRIX).await;
+    app.remove_upload(MATRIX).await;
+
+    app.fail(MATRIX, WORKER, "boom").await;
+
+    let job = job(&app).await;
+    assert_eq!(job["state"], "closed");
+    assert_eq!(job["last_error"], "the upload is no longer in ingest");
+    assert!(app.published_tasks().is_empty());
+}
+
 // --- the admin list ----------------------------------------------------------
 
 #[tokio::test]
