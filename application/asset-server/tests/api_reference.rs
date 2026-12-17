@@ -3,11 +3,13 @@
 
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use axum::Router;
+use axum::body::Body;
+use axum::http::Request;
 use common::TestApp;
 use serde_json::Value;
+use tower::ServiceExt;
 
 async fn spec(app: &TestApp) -> Value {
     app.get_json("/openapi.json").await
@@ -128,74 +130,45 @@ async fn request_bodies_come_with_examples() {
     }
 }
 
-/// The reference itself is not in the reference.
-const NOT_IN_SPEC: [&str; 2] = ["GET /openapi.json", "GET /api-docs"];
-
+/// That every route is in the spec is checked by clippy (see `clippy.toml`); this checks that the
+/// spec's paths are served, with exactly the documented methods.
 #[tokio::test]
-async fn every_route_is_in_the_spec_and_nothing_else() {
+async fn every_path_of_the_spec_is_served_with_exactly_its_methods() {
     let app = TestApp::start().await;
-
-    let mut routes: BTreeSet<String> = routes(app.router());
     let spec = spec(&app).await;
-    let documented: BTreeSet<String> = spec["paths"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .flat_map(|(path, item)| {
-            item.as_object()
-                .unwrap()
-                .keys()
-                .filter(|key| *key != "parameters")
-                .map(move |method| format!("{} {path}", method.to_uppercase()))
-        })
-        .collect();
 
-    assert!(routes.len() > 20, "found the routes: {routes:?}");
-    for route in NOT_IN_SPEC {
-        assert!(routes.remove(route), "{route} is served");
+    for (path, item) in spec["paths"].as_object().unwrap() {
+        let documented: BTreeSet<String> = item
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|key| *key != "parameters")
+            .map(|method| method.to_uppercase())
+            .collect();
+        assert_eq!(served_methods(&app, path).await, documented, "{path}");
     }
-    let undocumented: Vec<_> = routes.difference(&documented).collect();
-    let unrouted: Vec<_> = documented.difference(&routes).collect();
-    assert!(
-        undocumented.is_empty(),
-        "routes missing from the spec (annotate them with #[utoipa::path]): {undocumented:?}"
-    );
-    assert!(
-        unrouted.is_empty(),
-        "spec entries without a route: {unrouted:?}"
-    );
 }
 
-/// Every route of `router` as `"METHOD /path"`, a wildcard `{*key}` written
-/// `{key}` as OpenAPI does. axum has no API to list routes, so this reads
-/// them from its `Debug` output (`RouteId(n): MethodRouter(… allow_header:
-/// Bytes(b"GET,HEAD") })` and `paths: {RouteId(n): "/path"}`); HEAD comes
-/// with every GET.
-fn routes(router: &Router) -> BTreeSet<String> {
-    let debug = format!("{router:?}");
-    let path_router = &debug[..debug
-        .find("fallback_router:")
-        .expect("axum's Debug output changed")];
-    let mut methods = BTreeMap::new();
-    let mut paths = BTreeMap::new();
-    for entry in path_router.split("RouteId(").skip(1) {
-        let (id, rest) = entry.split_once(')').unwrap();
-        if let Some(path) = rest.strip_prefix(": \"") {
-            let path = &path[..path.find('"').unwrap()];
-            paths.insert(id.to_string(), path.replace("{*", "{"));
-        } else if let Some((_, allowed)) = rest.split_once("allow_header: Bytes(b\"") {
-            let allowed = &allowed[..allowed.find('"').unwrap()];
-            methods.insert(id.to_string(), allowed.to_string());
-        }
-    }
-    methods
-        .iter()
-        .flat_map(|(id, allowed)| {
-            let path = &paths[id];
-            allowed
-                .split(',')
-                .filter(|method| *method != "HEAD")
-                .map(move |method| format!("{method} {path}"))
-        })
+/// The methods `path` (its parameters filled in) is served with, HEAD left out as it comes with
+/// every GET: what the `Allow` header of a 405 lists (RFC 9110, 15.5.6). Empty without a route.
+async fn served_methods(app: &TestApp, path: &str) -> BTreeSet<String> {
+    let uri: Vec<&str> = path
+        .split('/')
+        .map(|part| if part.starts_with('{') { "1" } else { part })
+        .collect();
+    let request = Request::builder()
+        .method("TRACE") // no endpoint uses it
+        .uri(uri.join("/"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.router().clone().oneshot(request).await.unwrap();
+    response
+        .headers()
+        .get("allow")
+        .map(|allow| allow.to_str().unwrap())
+        .unwrap_or_default()
+        .split(',')
+        .map(|method| method.trim().to_string())
+        .filter(|method| !method.is_empty() && method != "HEAD")
         .collect()
 }

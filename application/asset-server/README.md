@@ -67,12 +67,15 @@ The API reference (`/api-docs`, `/openapi.json`) is generated from the handlers 
    request_body = ..., responses(...))]`: every status it answers, errors as `body = ErrorBody`.
    Its doc comment's first line is the summary: one line, in the glossary's terms.
 2. Register it with `.routes(routes!(handler))` on the module's `OpenApiRouter`, one `routes!` per
-   path (handlers of the same path together). A plain `.route(...)` is served but not documented.
+   path (handlers of the same path together): this adds it to the router and the reference at once.
+   Clippy rejects the calls that add only a route, like `.route(...)` (`clippy.toml`). If `routes!`
+   cannot express the path, allow the call with a reason and add the spec entry by hand, as
+   `http/images.rs` does.
 3. Derive `ToSchema` on the types it takes and answers (`#[schema(as = Name)]` for a glossary
    name, `example = json!(...)` on request bodies).
 
-`tests/api_reference.rs` fails for a route missing from the reference (it reads the router's
-routes).
+`tests/api_reference.rs` checks the other direction: every path in the reference is served, with
+exactly the documented methods (the `Allow` header of a 405).
 
 ## Writing a scenario test
 

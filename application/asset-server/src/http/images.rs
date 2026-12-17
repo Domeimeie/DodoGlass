@@ -17,6 +17,10 @@ use super::{ApiError, ErrorBody};
 
 /// The image route, with the `assets` bucket as its state. A key contains `/`, which an OpenAPI
 /// path cannot say: the route is axum's wildcard `{*key}`, its spec entry from [`Images`].
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a wildcard path; documented by `Images`"
+)]
 pub fn routes(assets: Arc<dyn ObjectStore>) -> OpenApiRouter {
     OpenApiRouter::<Arc<dyn ObjectStore>>::with_openapi(Images::openapi())
         .route("/images/{*key}", get(image))

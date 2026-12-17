@@ -1,0 +1,14 @@
+# Every route is registered with `.routes(routes!(handler))`, which adds it to the router and to
+# the API reference at once. The other ways to add a route leave the reference out.
+disallowed-methods = [
+    { path = "axum::Router::route", reason = "not in the API reference: use OpenApiRouter::routes" },
+    { path = "axum::Router::route_service", reason = "not in the API reference: use OpenApiRouter::routes" },
+    { path = "axum::Router::nest_service", reason = "not in the API reference: use OpenApiRouter::routes" },
+    { path = "axum::Router::fallback", reason = "not in the API reference: use OpenApiRouter::routes" },
+    { path = "axum::Router::fallback_service", reason = "not in the API reference: use OpenApiRouter::routes" },
+    { path = "utoipa_axum::router::OpenApiRouter::route", reason = "not in the API reference: use OpenApiRouter::routes" },
+    { path = "utoipa_axum::router::OpenApiRouter::route_service", reason = "not in the API reference: use OpenApiRouter::routes" },
+    { path = "utoipa_axum::router::OpenApiRouter::nest_service", reason = "not in the API reference: use OpenApiRouter::routes" },
+    { path = "utoipa_axum::router::OpenApiRouter::fallback", reason = "not in the API reference: use OpenApiRouter::routes" },
+    { path = "utoipa_axum::router::OpenApiRouter::fallback_service", reason = "not in the API reference: use OpenApiRouter::routes" },
+]

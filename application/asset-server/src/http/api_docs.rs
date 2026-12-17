@@ -29,6 +29,10 @@ use utoipa_scalar::{Scalar, Servable};
 pub struct ApiDoc;
 
 /// `/openapi.json` and `/api-docs` (Scalar, its script from a CDN: the browser needs the internet).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the reference does not list itself"
+)]
 pub fn routes(spec: Spec) -> Router {
     let json = spec.to_json().expect("the OpenAPI document serialises");
     let page = Scalar::with_url("/api-docs", spec).title("DodoGlass asset server API");
