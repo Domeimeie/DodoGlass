@@ -76,7 +76,7 @@ Every option has an environment variable (`--help` shows them all):
 | `--mqtt-topic`, `--mqtt-group` | `TRANSCODER_MQTT_TOPIC`, `_GROUP` | `dodoglass/ingest`, `transcoders` |
 | `--mqtt-status-topic`, `--mqtt-workers-topic` | `TRANSCODER_MQTT_STATUS_TOPIC`, `_WORKERS_TOPIC` | `dodoglass/status`, `dodoglass/workers` |
 | `--mqtt-jobs-topic`, `--mqtt-transcode-topic` | `TRANSCODER_MQTT_JOBS_TOPIC`, `_TRANSCODE_TOPIC` | `dodoglass/jobs`, `dodoglass/transcode` |
-| `--stall-timeout` | `TRANSCODER_STALL_TIMEOUT` | `300` s without progress from ffmpeg |
+| `--stall-timeout` | `TRANSCODER_STALL_TIMEOUT` | `300` s without progress from ffmpeg, or in storing its last files |
 | `--s3-endpoint`, `--s3-access-key`, `--s3-secret-key` | `TRANSCODER_S3_*` (prefer it for the secret: arguments show in `ps`) | none: no S3 |
 | `--s3-region` | `TRANSCODER_S3_REGION` | `us-east-1` |
 | `--output-bucket` | `TRANSCODER_OUTPUT_BUCKET` | none: write to `--out` |

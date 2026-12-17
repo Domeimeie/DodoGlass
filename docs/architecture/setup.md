@@ -202,7 +202,7 @@ All from the repository root:
 | `init` ends with `RustFS did not answer within 60 s` | RustFS failed to start: `go-task infra:logs` and look for errors |
 | Upload works, but no MQTT message | Check the file ends in lowercase `.mp4`, `.mov` or `.mkv` (case-sensitive). Check the RustFS log for `mqtt` errors. Run `go-task infra:up` again to reset the rules |
 | A job stays Queued | No transcoder is running, or the transcoder could not get `accepted` confirmed (log: `accepted not confirmed`) and handed the upload back ([Jobs and restarts](transcoder.md#jobs-and-restarts)). `POST /admin/jobs/<id>/restart` publishes it again |
-| A job is Failed | `last_error` says why (e.g. `no progress from ffmpeg for 300 s`, `--stall-timeout`); fix it, then `POST /admin/jobs/<id>/restart` |
+| A job is Failed | `last_error` says why (e.g. `no progress from ffmpeg for 300 s`, `--stall-timeout`; `manifest … is not in final`); fix it, then `POST /admin/jobs/<id>/restart` |
 | A job is Closed | Its upload was gone from `ingest` (or replaced) when it was to be restarted; upload it again |
 | ffmpeg: `Unknown encoder 'libx264'` | `ffmpeg-free` is installed instead of RPM Fusion's ffmpeg, see step 1 |
 | `cargo fmt` / `cargo clippy`: `no such command` | `sudo dnf install rustfmt clippy` |

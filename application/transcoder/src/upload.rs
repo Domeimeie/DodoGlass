@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -38,10 +38,11 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use socket2::SockRef;
-use tokio::net::{TcpListener, TcpSocket};
-use tokio::sync::Notify;
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use futures_util::future::BoxFuture;
@@ -54,6 +55,10 @@ const MAX_FILE_BYTES: usize = 512 * 1024 * 1024;
 
 /// The most read from a connection at once, and so before a file waits for room.
 const CHUNK: usize = 64 * 1024;
+
+/// How long a connection may take to send its request. ffmpeg sends it at once;
+/// anything else that connects must not keep [`UploadServer::settle`] waiting.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a file waits for unfinished files to finish, see [`Buffer`].
 const STANDSTILL: Duration = Duration::from_millis(100);
@@ -73,7 +78,9 @@ pub struct Stats {
 pub struct UploadServer {
     base_url: String,
     bucket: String,
-    stats: Arc<Mutex<HashMap<String, Stats>>>,
+    uploads: Arc<Uploads>,
+    /// Asks the accept loop to accept every connection made so far.
+    accept_all: mpsc::Sender<oneshot::Sender<Result<()>>>,
 }
 
 /// Where the received files go: the bucket, or a stand-in in tests.
@@ -95,7 +102,7 @@ struct Shared {
     storage: Arc<dyn Sink>,
     bucket: String,
     prefix: String,
-    stats: Arc<Mutex<HashMap<String, Stats>>>,
+    uploads: Arc<Uploads>,
     buffer: Arc<Buffer>,
     versions: Versions,
 }
@@ -111,48 +118,36 @@ impl UploadServer {
         let listener = listen().context("cannot open the local upload endpoint")?;
         let port = listener.local_addr()?.port();
         let token = random_token()?;
-        let stats = Arc::new(Mutex::new(HashMap::new()));
+        let uploads = Arc::new(Uploads::default());
         let shared = Arc::new(Shared {
             storage,
             bucket: bucket.clone(),
             prefix: format!("/{token}/"),
-            stats: stats.clone(),
+            uploads: uploads.clone(),
             buffer: Arc::new(Buffer::new(buffer_bytes)),
             versions: Versions::default(),
         });
 
+        let (accept_all, mut accept_requests) = mpsc::channel::<oneshot::Sender<Result<()>>>(1);
         tokio::spawn(async move {
             loop {
-                let (stream, _) = match listener.accept().await {
-                    Ok(conn) => conn,
-                    Err(e) => {
-                        warn!(error = %e, "upload endpoint: accept failed");
-                        continue;
+                tokio::select! {
+                    accepted = listener.accept() => match accepted {
+                        Ok((stream, _)) => serve(stream, &shared),
+                        Err(e) => warn!(error = %e, "upload endpoint: accept failed"),
+                    },
+                    Some(done) = accept_requests.recv() => {
+                        let _ = done.send(accept_waiting(&listener, &shared));
                     }
-                };
-                let shared = shared.clone();
-                tokio::spawn(async move {
-                    let service = service_fn(move |req| handle(req, shared.clone()));
-                    // One file per connection (-http_persistent 0). ffmpeg
-                    // closes its side right after the body, without waiting
-                    // for the answer: half_close keeps the request running
-                    // instead of dropping it (and the file) on that EOF.
-                    if let Err(e) = http1::Builder::new()
-                        .half_close(true)
-                        .max_buf_size(CHUNK)
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await
-                    {
-                        debug!(error = %e, "upload connection ended");
-                    }
-                });
+                }
             }
         });
 
         Ok(UploadServer {
             base_url: format!("http://127.0.0.1:{port}/{token}"),
             bucket,
-            stats,
+            uploads,
+            accept_all,
         })
     }
 
@@ -165,13 +160,191 @@ impl UploadServer {
         &self.bucket
     }
 
-    /// Takes (and resets) the statistics for everything below `prefix`.
-    pub fn take_stats(&self, prefix: &str) -> Stats {
-        self.stats
-            .lock()
-            .expect("stats lock poisoned")
-            .remove(prefix.trim_end_matches('/'))
-            .unwrap_or_default()
+    /// Forgets the uploads below `prefix` (`<task>/<format>`) so far.
+    pub fn forget(&self, prefix: &str) {
+        self.uploads.lock().groups.remove(prefix);
+    }
+
+    /// To be called once ffmpeg has exited: waits until every file it uploaded
+    /// below `prefix` (`<task>/<format>`) is stored or has failed, and returns
+    /// the statistics. Fails if none of them gets there for `stall_timeout`.
+    ///
+    /// ffmpeg's last files can be anywhere between its exit and the bucket. Its
+    /// connections are all made, so: accept those still waiting for that, let
+    /// each say (in its request) which run it belongs to, then wait for those
+    /// of this one. Uploads of other runs are not waited for.
+    pub async fn settle(&self, prefix: &str, stall_timeout: Duration) -> Result<Stats> {
+        let (done, accepted) = oneshot::channel();
+        self.accept_all.send(done).await?;
+        accepted.await??;
+        let last_connection = self.uploads.lock().connections;
+
+        let mut finished = 0;
+        let mut deadline = Instant::now() + stall_timeout;
+        loop {
+            // Created before looking, so that no change is missed.
+            let changed = self.uploads.changed.notified();
+            {
+                let mut tracked = self.uploads.lock();
+                let unread = tracked.unread.range(..=last_connection).next().is_some();
+                let group = tracked.groups.get(prefix).cloned().unwrap_or_default();
+                let group = group.lock().expect("group lock poisoned");
+                if !unread && group.running == 0 {
+                    tracked.groups.remove(prefix);
+                    return Ok(group.stats.clone());
+                }
+                if group.finished > finished {
+                    finished = group.finished;
+                    deadline = Instant::now() + stall_timeout;
+                }
+            }
+            ensure!(
+                tokio::time::timeout_at(deadline, changed).await.is_ok(),
+                "no progress storing the output for {} s",
+                stall_timeout.as_secs_f64()
+            );
+        }
+    }
+}
+
+/// Serves one connection in a task of its own.
+fn serve(stream: TcpStream, shared: &Arc<Shared>) {
+    let unread = Mutex::new(Some(Unread::new(&shared.uploads)));
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let service = service_fn(move |req| {
+            let unread = unread.lock().expect("unread lock poisoned").take();
+            handle(req, shared.clone(), unread)
+        });
+        // One file per connection (-http_persistent 0). ffmpeg
+        // closes its side right after the body, without waiting
+        // for the answer: half_close keeps the request running
+        // instead of dropping it (and the file) on that EOF.
+        if let Err(e) = http1::Builder::new()
+            .half_close(true)
+            .timer(TokioTimer::new())
+            .header_read_timeout(REQUEST_TIMEOUT)
+            .max_buf_size(CHUNK)
+            .serve_connection(TokioIo::new(stream), service)
+            .await
+        {
+            debug!(error = %e, "upload connection ended");
+        }
+    });
+}
+
+/// Accepts every connection that is waiting for it. Asks the kernel directly:
+/// tokio's `accept` can still say "none" when one has just arrived.
+fn accept_waiting(listener: &TcpListener, shared: &Arc<Shared>) -> Result<()> {
+    loop {
+        match SockRef::from(listener).accept() {
+            Ok((socket, _)) => {
+                socket.set_nonblocking(true)?;
+                serve(TcpStream::from_std(socket.into())?, shared);
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e).context("cannot accept the last uploads"),
+        }
+    }
+}
+
+/// What is under way, so that [`UploadServer::settle`] can wait for it.
+#[derive(Default)]
+struct Uploads {
+    tracked: Mutex<Tracked>,
+    /// `tracked` or one of its groups changed: those waiting look again.
+    changed: Notify,
+}
+
+#[derive(Default)]
+struct Tracked {
+    /// The uploads of each ffmpeg run, by `<task>/<format>`.
+    groups: HashMap<String, Arc<Mutex<Group>>>,
+    /// Number of the latest connection.
+    connections: u64,
+    /// Connections whose request is not read yet: they may belong to any run.
+    unread: BTreeSet<u64>,
+}
+
+#[derive(Default)]
+struct Group {
+    running: usize,
+    /// Uploads that ended in any way.
+    finished: u64,
+    stats: Stats,
+}
+
+impl Uploads {
+    fn lock(&self) -> MutexGuard<'_, Tracked> {
+        self.tracked.lock().expect("uploads lock poisoned")
+    }
+
+    fn begin(&self, key: &str) -> Upload<'_> {
+        let mut tracked = self.lock();
+        let group = tracked.groups.entry(stats_group(key)).or_default().clone();
+        group.lock().expect("group lock poisoned").running += 1;
+        Upload {
+            uploads: self,
+            group,
+            result: Err(format!("{key}: connection lost")),
+        }
+    }
+}
+
+/// A connection whose request is not read yet; dropped once it is (or the
+/// connection ended without one).
+struct Unread {
+    uploads: Arc<Uploads>,
+    connection: u64,
+}
+
+impl Unread {
+    fn new(uploads: &Arc<Uploads>) -> Self {
+        let mut tracked = uploads.lock();
+        tracked.connections += 1;
+        let connection = tracked.connections;
+        tracked.unread.insert(connection);
+        Unread {
+            uploads: uploads.clone(),
+            connection,
+        }
+    }
+}
+
+impl Drop for Unread {
+    fn drop(&mut self) {
+        self.uploads.lock().unread.remove(&self.connection);
+        self.uploads.changed.notify_waiters();
+    }
+}
+
+/// One file on its way, from the request to the answer. Counted on drop, so
+/// that none is forgotten, whatever becomes of its connection.
+struct Upload<'a> {
+    uploads: &'a Uploads,
+    group: Arc<Mutex<Group>>,
+    /// The bytes stored (`None`: skipped), or what went wrong.
+    result: Result<Option<u64>, String>,
+}
+
+impl Drop for Upload<'_> {
+    fn drop(&mut self) {
+        let mut group = self.group.lock().expect("group lock poisoned");
+        group.running -= 1;
+        group.finished += 1;
+        match &mut self.result {
+            Ok(Some(bytes)) => {
+                group.stats.files += 1;
+                group.stats.bytes += *bytes;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                group.stats.failed += 1;
+                group.stats.last_error = Some(std::mem::take(e));
+            }
+        }
+        self.uploads.changed.notify_waiters();
     }
 }
 
@@ -350,7 +523,11 @@ async fn receive<'a>(mut body: Incoming, buffer: &'a Buffer) -> Result<(Bytes, H
 
 type Reply = Response<Full<Bytes>>;
 
-async fn handle(req: Request<Incoming>, shared: Arc<Shared>) -> Result<Reply, Infallible> {
+async fn handle(
+    req: Request<Incoming>,
+    shared: Arc<Shared>,
+    unread: Option<Unread>,
+) -> Result<Reply, Infallible> {
     let Some(key) = req
         .uri()
         .path()
@@ -362,10 +539,11 @@ async fn handle(req: Request<Incoming>, shared: Arc<Shared>) -> Result<Reply, In
     if key.is_empty() || key.split('/').any(|part| part.is_empty() || part == "..") {
         return Ok(reply(StatusCode::BAD_REQUEST, "invalid key"));
     }
-    let group = stats_group(&key);
 
     match *req.method() {
         Method::PUT | Method::POST => {
+            let mut upload = shared.uploads.begin(&key);
+            drop(unread); // only now, so that it is never missing from both
             let version = shared.versions.of(&key);
             // ffmpeg sends the file with chunked encoding (length unknown in
             // advance), and S3 wants the length up front: so collect this one
@@ -373,7 +551,7 @@ async fn handle(req: Request<Incoming>, shared: Arc<Shared>) -> Result<Reply, In
             let (body, held) = match receive(req.into_body(), &shared.buffer).await {
                 Ok(received) => received,
                 Err(e) => {
-                    record(&shared, &group, 0, Some(format!("receiving {key}: {e}")));
+                    upload.result = Err(format!("receiving {key}: {e}"));
                     return Ok(reply(StatusCode::BAD_REQUEST, "could not read body"));
                 }
             };
@@ -382,33 +560,37 @@ async fn handle(req: Request<Incoming>, shared: Arc<Shared>) -> Result<Reply, In
             let _turn = version.storing.lock().await;
             if version.latest.load(Ordering::Relaxed) > held.file {
                 debug!(%key, "skipped, a later version is here");
+                upload.result = Ok(None);
                 return Ok(reply(StatusCode::CREATED, ""));
             }
             match shared.storage.put(&shared.bucket, &key, body).await {
                 Ok(()) => {
                     debug!(%key, size, "uploaded");
-                    record(&shared, &group, size, None);
+                    upload.result = Ok(Some(size));
                     Ok(reply(StatusCode::CREATED, ""))
                 }
                 Err(e) => {
                     let e = format!("{e:#}");
                     warn!(%key, error = %e, "upload failed");
-                    record(&shared, &group, 0, Some(e));
+                    upload.result = Err(e);
                     Ok(reply(StatusCode::BAD_GATEWAY, "upload to storage failed"))
                 }
             }
         }
         // The DASH muxer may remove segments it no longer lists.
-        Method::DELETE => match shared.storage.delete(&shared.bucket, &key).await {
-            Ok(()) => {
-                debug!(%key, "deleted");
-                Ok(reply(StatusCode::NO_CONTENT, ""))
+        Method::DELETE => {
+            drop(unread); // not an upload: nobody waits for it
+            match shared.storage.delete(&shared.bucket, &key).await {
+                Ok(()) => {
+                    debug!(%key, "deleted");
+                    Ok(reply(StatusCode::NO_CONTENT, ""))
+                }
+                Err(e) => {
+                    warn!(%key, error = format!("{e:#}"), "delete failed");
+                    Ok(reply(StatusCode::BAD_GATEWAY, "delete failed"))
+                }
             }
-            Err(e) => {
-                warn!(%key, error = format!("{e:#}"), "delete failed");
-                Ok(reply(StatusCode::BAD_GATEWAY, "delete failed"))
-            }
-        },
+        }
         _ => Ok(reply(StatusCode::METHOD_NOT_ALLOWED, "")),
     }
 }
@@ -416,21 +598,6 @@ async fn handle(req: Request<Incoming>, shared: Arc<Shared>) -> Result<Reply, In
 /// "task/hls/720p/seg_001.ts" -> "task/hls": statistics are kept per job.
 fn stats_group(key: &str) -> String {
     key.splitn(3, '/').take(2).collect::<Vec<_>>().join("/")
-}
-
-fn record(shared: &Shared, group: &str, bytes: u64, error: Option<String>) {
-    let mut stats = shared.stats.lock().expect("stats lock poisoned");
-    let entry = stats.entry(group.to_string()).or_default();
-    match error {
-        None => {
-            entry.files += 1;
-            entry.bytes += bytes;
-        }
-        Some(e) => {
-            entry.failed += 1;
-            entry.last_error = Some(e);
-        }
-    }
 }
 
 fn reply(status: StatusCode, body: &'static str) -> Reply {
@@ -451,7 +618,6 @@ fn random_token() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use tokio::io::AsyncWriteExt;
-    use tokio::net::TcpStream;
 
     use super::*;
     use crate::config::Config;
@@ -620,16 +786,12 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
 
-        // ffmpeg has exited; wait until nothing more is stored.
-        let mut stored = None;
-        while stored != Some(sink.stored_bytes()) {
-            stored = Some(sink.stored_bytes());
-            tokio::time::sleep(delay * 3 + Duration::from_millis(200)).await;
-        }
+        let prefix = format!("t/{}", format.dir_name());
+        let stats = server.settle(&prefix, STALL).await.unwrap();
         let files = sink.files.lock().unwrap().clone();
         Received {
             files,
-            stats: server.take_stats(&format!("t/{}", format.dir_name())),
+            stats,
             segments,
             left_at_exit: sink.stored_bytes() - stored_at_exit,
             peak_storing: sink.storing.lock().unwrap().1,
@@ -735,7 +897,7 @@ mod tests {
             sink.files.lock().unwrap().values().all(|f| f.len() == MIB),
             "files are cut off"
         );
-        assert_eq!(server.take_stats("t/dash").failed, 0);
+        assert_eq!(server.settle("t/dash", STALL).await.unwrap().failed, 0);
     }
 
     /// Several ffmpeg runs at once: the room goes to a few files that finish
@@ -831,16 +993,8 @@ mod tests {
             let mut broken = open_put(&server, &format!("broken/hls/{i}")).await;
             send_chunk(&mut broken, &vec![7u8; MIB / 4]).await;
         }
-        while server
-            .stats
-            .lock()
-            .unwrap()
-            .get("broken/hls")
-            .map(|s| s.failed)
-            != Some(4)
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let broken = server.settle("broken/hls", STALL).await.unwrap();
+        assert_eq!(broken.failed, 4);
         for i in 0..2 {
             let mut stream = open_put(&server, &format!("t/hls/{i}")).await;
             send_chunk(&mut stream, &vec![7u8; MIB / 4]).await;
@@ -853,8 +1007,161 @@ mod tests {
         assert_eq!(sink.storing.lock().unwrap().1, MIB / 2);
     }
 
+    /// Uploads a file of one byte without giving the receiver (on the same
+    /// thread) a chance to run: ffmpeg has sent it and exited, but the
+    /// connection is not even accepted.
+    fn put_and_exit(server: &UploadServer, key: &str) {
+        use std::io::Write;
+        let url = server.url_for(key);
+        let (address, path) = url
+            .strip_prefix("http://")
+            .unwrap()
+            .split_once('/')
+            .unwrap();
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "PUT /{path} HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\nx"
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn settling_waits_for_files_not_even_accepted() {
+        let sink = SlowSink::new(DELAY);
+        let server = UploadServer::start(sink.clone(), "b".into(), MIB)
+            .await
+            .unwrap();
+        for i in 0..50 {
+            put_and_exit(&server, &format!("t/hls/{i}"));
+        }
+
+        let stats = server.settle("t/hls", STALL).await.unwrap();
+
+        assert_eq!((stats.files, stats.failed), (50, 0));
+        assert_eq!(sink.files.lock().unwrap().len(), 50);
+    }
+
+    /// Stores at once, except below "hangs": never, and below "fails": fails
+    /// after a minute.
+    struct MoodySink;
+
+    impl Sink for MoodySink {
+        fn put<'a>(&'a self, _: &'a str, key: &'a str, _: Bytes) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                if key.starts_with("hangs") {
+                    std::future::pending::<()>().await;
+                }
+                if key.starts_with("fails") {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    anyhow::bail!("storage is down");
+                }
+                Ok(())
+            })
+        }
+        fn delete<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> {
+            unreachable!()
+        }
+    }
+
+    async fn start(sink: Arc<dyn Sink>) -> UploadServer {
+        UploadServer::start(sink, "b".into(), MIB).await.unwrap()
+    }
+
+    // `start_paused`: the clock jumps ahead while everything waits.
+
+    #[tokio::test(start_paused = true)]
+    async fn settling_does_not_wait_for_other_runs() {
+        let server = start(Arc::new(MoodySink)).await;
+        put_and_exit(&server, "hangs/hls/1");
+        put_and_exit(&server, "t/dash/1");
+        put_and_exit(&server, "t/hls/1");
+
+        assert_eq!(server.settle("t/hls", STALL).await.unwrap().files, 1);
+        assert_eq!(server.settle("t/dash", STALL).await.unwrap().files, 1);
+    }
+
+    /// Nobody can tell which run it belongs to, but ffmpeg never does this.
+    #[tokio::test(start_paused = true)]
+    async fn settling_gives_up_on_a_connection_that_never_asks_for_anything() {
+        let server = start(Arc::new(MoodySink)).await;
+        let address = server.base_url.split('/').nth(2).unwrap();
+        let _silent = std::net::TcpStream::connect(address).unwrap();
+        put_and_exit(&server, "t/hls/1");
+
+        assert_eq!(server.settle("t/hls", STALL).await.unwrap().files, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settling_fails_once_nothing_is_stored_for_the_stall_timeout() {
+        let server = start(Arc::new(MoodySink)).await;
+        put_and_exit(&server, "hangs/hls/1");
+
+        let started = Instant::now();
+        let error = server.settle("hangs/hls", STALL).await.unwrap_err();
+
+        assert!(error.to_string().contains("no progress storing"), "{error}");
+        assert_eq!(started.elapsed().as_secs(), STALL.as_secs());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settling_waits_as_long_as_files_keep_being_stored() {
+        let server = start(SlowSink::new(STALL * 3 / 4)).await;
+        // The second waits for the first.
+        put_and_exit(&server, "t/dash/manifest.mpd");
+        let uploads = server.uploads.clone();
+        while uploads.lock().groups.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        put_and_exit(&server, "t/dash/manifest.mpd");
+
+        assert_eq!(server.settle("t/dash", STALL).await.unwrap().files, 2);
+    }
+
+    /// An attempt that was given up leaves uploads behind; the next one may
+    /// start before they end.
+    #[tokio::test(start_paused = true)]
+    async fn uploads_of_an_earlier_attempt_do_not_count() {
+        let server = start(Arc::new(MoodySink)).await;
+        put_and_exit(&server, "fails/hls/1");
+        let stall = Duration::from_secs(1);
+        server.settle("fails/hls", stall).await.unwrap_err();
+
+        server.forget("fails/hls");
+        let stats = server.settle("fails/hls", STALL).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(120)).await;
+
+        assert_eq!(stats, Stats::default());
+        let later = server.settle("fails/hls", STALL).await.unwrap();
+        assert_eq!(later, Stats::default());
+    }
+
+    /// Reset while the file is being stored: it may be lost, not unnoticed.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_whose_connection_is_reset_is_stored_or_counts_as_failed() {
+        let sink = SlowSink::new(DELAY);
+        let server = start(sink.clone()).await;
+        let mut stream = open_put(&server, "t/hls/1").await;
+        send_chunk(&mut stream, b"x").await;
+        stream.write_all(b"0\r\n\r\n").await.unwrap();
+        while sink.storing.lock().unwrap().0 == 0 {
+            tokio::task::yield_now().await;
+        }
+        SockRef::from(&stream)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(stream);
+
+        let stats = server.settle("t/hls", STALL).await.unwrap();
+
+        let stored = sink.files.lock().unwrap().len() as u64;
+        assert_eq!((stats.files, stats.failed), (stored, 1 - stored));
+    }
+
     const MIB: usize = 1024 * 1024;
     const DELAY: Duration = Duration::from_millis(100);
+    const STALL: Duration = Duration::from_secs(20);
 
     fn assert_held_back(received: &Received, limit: usize) {
         let total: usize = received.files.values().map(Bytes::len).sum();

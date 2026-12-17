@@ -128,6 +128,14 @@ impl Storage {
         }
     }
 
+    pub async fn exists(&self, bucket: &str, key: &str) -> Result<bool> {
+        match self.bucket(bucket)?.head(&object_path(key)?).await {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("cannot look up s3://{bucket}/{key}")),
+        }
+    }
+
     /// Deletes the object only if it is still the version `etag`
     /// (`DELETE` with `If-Match`). Deleting by name alone could remove a newer
     /// upload with the same name that arrived in the meantime, before its
@@ -226,6 +234,10 @@ impl crate::service::ObjectStorage for Storage {
     ) -> BoxFuture<'a, Result<Removal>> {
         Box::pin(Storage::delete_if_unchanged(self, bucket, key, etag))
     }
+
+    fn exists<'a>(&'a self, bucket: &'a str, key: &'a str) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(Storage::exists(self, bucket, key))
+    }
 }
 
 #[cfg(test)]
@@ -277,8 +289,10 @@ mod tests {
             .await
             .unwrap();
 
+        assert!(storage.exists("final", "sample/dash/a.m4s").await.unwrap());
         let deleted = storage.delete_prefix("final", "sample/dash").await.unwrap();
         assert_eq!(deleted, 2);
+        assert!(!storage.exists("final", "sample/dash/a.m4s").await.unwrap());
 
         let keys = |bucket: &'static str| {
             let store = storage.bucket(bucket).unwrap();

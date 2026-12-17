@@ -41,7 +41,7 @@ flowchart TB
 | `pubsub/mock.rs`, `pubsub/mqtt.rs` | the file-based and the MQTT 5 backend |
 | `pubsub/confirmed.rs` | job events with the broker's confirmation, on a connection of their own |
 | `pubsub/s3_event.rs` | an S3 bucket notification (as RustFS sends it) → bucket, key, eTag |
-| `storage.rs` | S3 (`object_store`): presigned read URLs, uploads, deleting old output and inputs |
+| `storage.rs` | S3 (`object_store`): presigned read URLs, uploads, looking up manifests, deleting old output and inputs |
 | `upload.rs` | HTTP endpoint on 127.0.0.1 that ffmpeg PUTs its output to; passes each file on to the bucket |
 
 | Type | What it is |
@@ -104,6 +104,7 @@ sequenceDiagram
         Svc->>Bus: accepted (confirmed)
         loop each format
             Svc->>Run: run_job
+            Note over Svc: wait for uploads,<br/>check manifest
             Svc-)Bus: status (best-effort)
         end
         Svc->>Bus: completed / failed (confirmed)
@@ -144,7 +145,7 @@ A **task**, as the mock takes it (over MQTT it is made from the
 | Step | Without the broker's confirmation |
 |---|---|
 | 1. publish `accepted` on `dodoglass/jobs` | tried twice more (after 5 s, 20 s); then not started, the upload is handed back |
-| 2. transcode every format | |
+| 2. each format: transcode, wait until its output is stored, check that its manifest is there | |
 | 3. publish `completed` (or `failed`) | the input stays, the upload is handed back |
 | 4. delete the input, acknowledge the upload message | |
 
@@ -163,6 +164,12 @@ A **task**, as the mock takes it (over MQTT it is made from the
 - **Hang watchdog:** if ffmpeg's position does not move for `--stall-timeout` seconds (default
   300), ffmpeg is killed and the task ends `failed`, like any other failure (unreadable input,
   failed upload).
+- **Waiting for the output:** ffmpeg exits before its last files are stored, some not even accepted
+  by `upload.rs` yet. `settle` accepts those, then waits until every file of this task and format is
+  stored, skipped as outdated, or failed. No file finished for `--stall-timeout` seconds: `failed`.
+- **Manifest check:** `hls/master.m3u8` or `dash/manifest.mpd` must be in the output (bucket or
+  folder), or the task ends `failed`. A lookup without an answer is tried 3 times, 3 s apart. The
+  segments a manifest lists are not checked.
 - **Restarts** from `dodoglass/transcode` come in the same subscription group as the uploads and
   are handled exactly like them.
 - **The worker id** is the same in the job events and in `dodoglass/workers/<worker>`, whose last

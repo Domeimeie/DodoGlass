@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail, ensure};
 use futures_util::future::BoxFuture;
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
@@ -51,6 +51,19 @@ const HAND_BACK_RETRY: Duration = if cfg!(test) {
     Duration::from_secs(5)
 };
 
+/// How long to wait before each new try to look up a manifest.
+const LOOKUP_RETRIES: [Duration; 2] = if cfg!(test) {
+    [Duration::from_millis(10); 2]
+} else {
+    [Duration::from_secs(3); 2]
+};
+
+/// How long one lookup may take.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a waiting task looks whether it was cancelled.
+const CANCEL_POLL: Duration = Duration::from_millis(100);
+
 pub struct Settings {
     pub worker_id: String,
     pub config: Config,
@@ -64,7 +77,8 @@ pub struct Settings {
     /// (default: delete them, so the input bucket only holds what is waiting).
     pub keep_input: bool,
     /// The hang watchdog: an ffmpeg run that reports no progress for this
-    /// long is stopped, and the task fails.
+    /// long is stopped, and the task fails. Also the limit for storing its
+    /// last files.
     pub stall_timeout: Duration,
     /// The programs run: `ffmpeg` and `ffprobe` from the `PATH`, stand-ins in tests.
     pub tools: Tools,
@@ -101,6 +115,8 @@ pub trait ObjectStorage: Send + Sync {
         key: &'a str,
         etag: &'a str,
     ) -> BoxFuture<'a, Result<Removal>>;
+    /// Whether the object is there.
+    fn exists<'a>(&'a self, bucket: &'a str, key: &'a str) -> BoxFuture<'a, Result<bool>>;
 }
 
 /// Where results go.
@@ -138,6 +154,19 @@ impl Context {
         // Forget locks nobody holds any more, so the map doesn't grow forever.
         ids.retain(|_, lock| Arc::strong_count(lock) > 1);
         ids.entry(id.to_string()).or_default().clone()
+    }
+
+    /// What `work` returns, or `None` as soon as running tasks are cancelled.
+    async fn unless_cancelled<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        let cancelled = async {
+            while !self.cancel.load(Ordering::Relaxed) {
+                tokio::time::sleep(CANCEL_POLL).await;
+            }
+        };
+        tokio::select! {
+            result = work => Some(result),
+            () = cancelled => None,
+        }
     }
 }
 
@@ -468,7 +497,7 @@ where
                 Ok(n) => info!(format = label, deleted = n, "removed earlier output"),
                 Err(e) => return Err(failed(format!("{e:#}"))),
             }
-            uploads.take_stats(&prefix);
+            uploads.forget(&prefix);
         }
         info!(format = label, "job started");
         let mut m = status(StatusEvent::JobStarted);
@@ -536,24 +565,36 @@ where
         };
 
         let took_s = format!("{:.1}", job_started.elapsed().as_secs_f64());
-        // ffmpeg does not always stop when an upload fails, so check.
         let mut outcome = outcome;
-        if let Output::Bucket(uploads) = &s.output {
-            let stats = uploads.take_stats(&prefix);
-            if outcome == Outcome::Done && stats.failed > 0 {
-                outcome = Outcome::Failed(format!(
-                    "{} of {} uploads failed, last: {}",
-                    stats.failed,
-                    stats.failed + stats.files,
-                    stats.last_error.unwrap_or_default()
-                ));
-            } else if outcome == Outcome::Done {
-                info!(
+        if let (Outcome::Done, Output::Bucket(uploads)) = (&outcome, &s.output) {
+            // ffmpeg neither waits for its last uploads nor always stops when
+            // one fails, so do both here.
+            let settled = uploads.settle(&prefix, s.stall_timeout);
+            match ctx.unless_cancelled(settled).await {
+                None => outcome = Outcome::Cancelled,
+                Some(Ok(stats)) if stats.failed == 0 => info!(
                     format = label,
                     files = stats.files,
                     uploaded_mb = format!("{:.1}", stats.bytes as f64 / 1e6),
                     "uploaded"
-                );
+                ),
+                Some(Ok(stats)) => {
+                    outcome = Outcome::Failed(format!(
+                        "{} of {} uploads failed, last: {}",
+                        stats.failed,
+                        stats.failed + stats.files,
+                        stats.last_error.unwrap_or_default()
+                    ));
+                }
+                Some(Err(e)) => outcome = Outcome::Failed(format!("{e:#}")),
+            }
+        }
+        let key = manifest_key(&task.id, job.format, &job.manifest);
+        if outcome == Outcome::Done {
+            match ctx.unless_cancelled(check_manifest(s, &key)).await {
+                None => outcome = Outcome::Cancelled,
+                Some(Ok(())) => {}
+                Some(Err(e)) => outcome = Outcome::Failed(format!("{e:#}")),
             }
         }
         match outcome {
@@ -563,7 +604,6 @@ where
                 m.format = Some(label);
                 m.manifest = Some(job.manifest.display().to_string());
                 publish(m).await;
-                let key = manifest_key(&task.id, job.format, &job.manifest);
                 match job.format {
                     Format::Hls => manifests.hls = Some(key),
                     Format::Dash => manifests.dash = Some(key),
@@ -583,6 +623,38 @@ where
         }
     }
     Ok(manifests)
+}
+
+/// Fails unless the manifest `key` is in the output. An error is not an
+/// answer: it is looked up again, and in the end counts as a failure.
+async fn check_manifest(s: &Settings, key: &str) -> Result<()> {
+    let look_up = || async {
+        match (&s.output, &s.storage) {
+            (Output::Local(dir), _) => Ok(dir.join(key).try_exists()?),
+            (Output::Bucket(uploads), Some(storage)) => {
+                let lookup = storage.exists(uploads.bucket(), key);
+                tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await?
+            }
+            (Output::Bucket(_), None) => bail!("no S3 storage is configured"),
+        }
+    };
+    let mut retries = LOOKUP_RETRIES.iter();
+    let exists = loop {
+        match (look_up().await, retries.next()) {
+            (Ok(exists), _) => break exists,
+            (Err(e), None) => return Err(e.context(format!("cannot look up manifest {key}"))),
+            (Err(e), Some(delay)) => {
+                warn!(%key, error = format!("{e:#}"), "cannot look up the manifest, trying again");
+                tokio::time::sleep(*delay).await;
+            }
+        }
+    };
+    let output = match &s.output {
+        Output::Local(dir) => dir.display().to_string(),
+        Output::Bucket(uploads) => uploads.bucket().to_string(),
+    };
+    ensure!(exists, "manifest {key} is not in {output}");
+    Ok(())
 }
 
 /// `<task id>/hls/master.m3u8`: the manifest's key in the output bucket (or
@@ -641,9 +713,11 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
+    use bytes::Bytes;
     use tokio::sync::Notify;
 
     use crate::pubsub::Ack;
+    use crate::upload::Sink;
 
     const KEY: &str = "movies/The Matrix (1999)/matrix.mkv";
 
@@ -654,6 +728,8 @@ mod tests {
         jobs: Arc<Mutex<Vec<JobMessage>>>,
         /// What storage had deleted when each job event was published.
         deleted_at_publish: Arc<Mutex<Vec<usize>>>,
+        /// What storage had stored when each job event was published.
+        stored_at_publish: Arc<Mutex<Vec<Vec<String>>>>,
         storage: Arc<FakeStorage>,
         /// How many tries to hand an upload back go unconfirmed.
         hand_back_failures: Arc<AtomicUsize>,
@@ -696,6 +772,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(self.storage.deleted.lock().unwrap().len());
+            self.stored_at_publish
+                .lock()
+                .unwrap()
+                .push(self.storage.stored.lock().unwrap().clone());
             self.jobs.lock().unwrap().push(message.clone());
             Ok(())
         }
@@ -769,6 +849,47 @@ mod tests {
         /// What `read_url` answers: a local file.
         url: Mutex<String>,
         deleted: Mutex<Vec<(String, String, String)>>,
+        /// The keys uploaded to it.
+        stored: Mutex<Vec<String>>,
+        uploads: Mutex<Uploads>,
+        /// An upload has started.
+        uploading: Notify,
+        /// How many lookups fail before it answers.
+        lookup_failures: AtomicUsize,
+        lookups: AtomicUsize,
+    }
+
+    /// What becomes of the files uploaded to [`FakeStorage`].
+    #[derive(Clone, Copy, Default)]
+    enum Uploads {
+        #[default]
+        Stored,
+        Fail,
+        Hang,
+        /// Reported as stored, but not there.
+        Lose,
+    }
+
+    impl Sink for FakeStorage {
+        /// Takes a while, so ffmpeg has exited before its last file is stored.
+        fn put<'a>(&'a self, _: &'a str, key: &'a str, _: Bytes) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                self.uploading.notify_one();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let uploads = *self.uploads.lock().unwrap();
+                match uploads {
+                    Uploads::Stored => self.stored.lock().unwrap().push(key.to_string()),
+                    Uploads::Fail => anyhow::bail!("storage is down"),
+                    Uploads::Hang => std::future::pending().await,
+                    Uploads::Lose => {}
+                }
+                Ok(())
+            })
+        }
+
+        fn delete<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> {
+            unreachable!()
+        }
     }
 
     impl ObjectStorage for FakeStorage {
@@ -790,6 +911,17 @@ mod tests {
             self.deleted.lock().unwrap().push(entry);
             Box::pin(async { Ok(Removal::Deleted) })
         }
+
+        fn exists<'a>(&'a self, bucket: &'a str, key: &'a str) -> BoxFuture<'a, Result<bool>> {
+            assert_eq!(bucket, "final");
+            let lookup = self.lookups.fetch_add(1, Ordering::Relaxed);
+            let answers = lookup >= self.lookup_failures.load(Ordering::Relaxed);
+            let exists = self.stored.lock().unwrap().iter().any(|k| k == key);
+            Box::pin(async move {
+                anyhow::ensure!(answers, "storage is unreachable");
+                Ok(exists)
+            })
+        }
     }
 
     /// A folder with ffmpeg and ffprobe stand-ins, an input file, the output
@@ -799,11 +931,30 @@ mod tests {
         broker: Broker,
         /// Whether the broker confirms again after a hand-back.
         recovers: bool,
+        /// Output to a bucket instead of a folder.
+        to_bucket: bool,
+        /// Cancels the running tasks (two shutdown signals) as soon as an
+        /// upload has started.
+        cancel_while_uploading: bool,
     }
 
-    /// ffmpeg that reports progress and succeeds.
-    const WORKING_FFMPEG: &str =
-        "printf 'out_time_us=1000000\\nprogress=continue\\nout_time_us=2000000\\nprogress=end\\n'";
+    /// ffmpeg that reports progress, writes its manifest and succeeds. Like
+    /// the real one it uploads without waiting for the answer.
+    const WORKING_FFMPEG: &str = r#"
+        printf 'out_time_us=1000000\nprogress=continue\nout_time_us=2000000\nprogress=end\n'
+        for last; do :; done
+        case "$last" in
+            *.mpd) manifest="$last" ;;
+            *) manifest="${last%/%v/*}/master.m3u8" ;;
+        esac
+        case "$manifest" in
+            http://*)
+                rest="${manifest#http://127.0.0.1:}"
+                exec 3<>"/dev/tcp/127.0.0.1/${rest%%/*}"
+                printf 'PUT /%s HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\nx' "${rest#*/}" >&3
+                ;;
+            *) echo x > "$manifest" ;;
+        esac"#;
     /// ffmpeg that hangs without a word.
     const HANGING_FFMPEG: &str = "exec sleep 30";
 
@@ -836,6 +987,8 @@ mod tests {
                     ..Broker::default()
                 },
                 recovers: false,
+                to_bucket: false,
+                cancel_while_uploading: false,
             }
         }
 
@@ -861,10 +1014,17 @@ mod tests {
                 drained: drained.clone(),
                 recovers: self.recovers,
             };
+            let output = if self.to_bucket {
+                let storage = self.broker.storage.clone();
+                let uploads = UploadServer::start(storage, "final".into(), 1024 * 1024);
+                Output::Bucket(uploads.await.unwrap())
+            } else {
+                Output::Local(self.dir.join("out"))
+            };
             let settings = Settings {
                 worker_id: "worker-1".into(),
                 config: Config::load(None).unwrap(),
-                output: Output::Local(self.dir.join("out")),
+                output,
                 storage: Some(self.broker.storage.clone()),
                 formats: vec![Format::Hls, Format::Dash],
                 slots: 1,
@@ -878,12 +1038,15 @@ mod tests {
             let first = std::sync::atomic::AtomicBool::new(true);
             let signal = || {
                 let drained = drained.clone();
+                let storage = self.broker.storage.clone();
+                let cancel = self.cancel_while_uploading;
                 let first = first.swap(false, Ordering::Relaxed);
                 async move {
-                    if first {
-                        drained.notified().await
-                    } else {
-                        std::future::pending().await
+                    match (first, cancel) {
+                        (true, false) => drained.notified().await,
+                        (true, true) => storage.uploading.notified().await,
+                        (false, true) => {}
+                        (false, false) => std::future::pending().await,
                     }
                 }
             };
@@ -903,6 +1066,18 @@ mod tests {
             self.broker.acks.load(Ordering::Relaxed)
         }
 
+        /// The error of the job event `failed`, after `accepted` and as the
+        /// last event; with it the input must stay for a restart.
+        fn failure(&self) -> String {
+            assert_eq!(self.broker.events(), ["accepted", "failed"]);
+            assert!(self.deleted().is_empty(), "the input is gone");
+            assert_eq!(self.acks(), 1);
+            match &self.broker.jobs.lock().unwrap()[1].event {
+                JobEvent::Failed { error } => error.clone(),
+                other => panic!("not failed: {other:?}"),
+            }
+        }
+
         fn hand_backs(&self) -> usize {
             self.broker.acks_at_hand_back.lock().unwrap().len()
         }
@@ -920,7 +1095,7 @@ mod tests {
 
     fn script(path: &Path, body: &str) {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::write(path, format!("#!/bin/bash\n{body}\n")).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
@@ -1041,6 +1216,122 @@ mod tests {
         assert_eq!(bench.ffmpeg_runs(), 1, "stops at the first format");
         assert!(bench.deleted().is_empty(), "the input stays for a restart");
         assert_eq!(bench.acks(), 1);
+    }
+
+    fn manifest_keys() -> [String; 2] {
+        let id = dodoglass_ids::task_id_from_key(KEY);
+        [
+            format!("{id}/hls/master.m3u8"),
+            format!("{id}/dash/manifest.mpd"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn completed_goes_out_only_after_the_last_file_is_stored() {
+        let mut bench = Bench::new(WORKING_FFMPEG);
+        bench.to_bucket = true;
+
+        bench.run(bench.task(), MINUTES).await;
+
+        assert_eq!(bench.broker.events(), ["accepted", "completed"]);
+        assert_eq!(
+            bench.broker.stored_at_publish.lock().unwrap()[1],
+            manifest_keys()
+        );
+        assert_eq!(bench.deleted().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_fails_to_store_after_ffmpeg_exited_fails_the_task() {
+        let mut bench = Bench::new(WORKING_FFMPEG);
+        bench.to_bucket = true;
+        *bench.broker.storage.uploads.lock().unwrap() = Uploads::Fail;
+
+        bench.run(bench.task(), MINUTES).await;
+
+        let error = bench.failure();
+        assert!(error.contains("1 of 1 uploads failed"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn storage_that_hangs_after_ffmpeg_exited_fails_the_task() {
+        let mut bench = Bench::new(WORKING_FFMPEG);
+        bench.to_bucket = true;
+        *bench.broker.storage.uploads.lock().unwrap() = Uploads::Hang;
+
+        bench.run(bench.task(), Duration::from_secs(1)).await;
+
+        let error = bench.failure();
+        assert!(error.contains("no progress storing"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_task_waiting_for_its_uploads_can_be_cancelled() {
+        let mut bench = Bench::new(WORKING_FFMPEG);
+        bench.to_bucket = true;
+        bench.cancel_while_uploading = true;
+        *bench.broker.storage.uploads.lock().unwrap() = Uploads::Hang;
+
+        bench.run(bench.task(), MINUTES).await;
+
+        assert_eq!(bench.broker.events(), ["accepted"]);
+        assert!(bench.deleted().is_empty());
+        assert_eq!(bench.acks(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_manifest_missing_in_the_bucket_fails_the_task() {
+        let mut bench = Bench::new(WORKING_FFMPEG);
+        bench.to_bucket = true;
+        *bench.broker.storage.uploads.lock().unwrap() = Uploads::Lose;
+
+        bench.run(bench.task(), MINUTES).await;
+
+        let expected = format!("manifest {} is not in final", manifest_keys()[0]);
+        assert_eq!(bench.failure(), expected);
+        assert_eq!(bench.ffmpeg_runs(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_manifest_missing_on_disk_fails_the_task() {
+        let bench = Bench::new("true");
+
+        bench.run(bench.task(), MINUTES).await;
+
+        let out = bench.dir.join("out");
+        let expected = format!(
+            "manifest {} is not in {}",
+            manifest_keys()[0],
+            out.display()
+        );
+        assert_eq!(bench.failure(), expected);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_that_fails_once_is_tried_again() {
+        let mut bench = Bench::new(WORKING_FFMPEG);
+        bench.to_bucket = true;
+        let storage = &bench.broker.storage;
+        storage.lookup_failures.store(1, Ordering::Relaxed);
+
+        bench.run(bench.task(), MINUTES).await;
+
+        assert_eq!(bench.broker.events(), ["accepted", "completed"]);
+        assert_eq!(bench.ffmpeg_runs(), 2);
+    }
+
+    #[tokio::test]
+    async fn storage_that_never_answers_the_lookup_fails_the_task() {
+        let mut bench = Bench::new(WORKING_FFMPEG);
+        bench.to_bucket = true;
+        let storage = &bench.broker.storage;
+        storage.lookup_failures.store(usize::MAX, Ordering::Relaxed);
+
+        bench.run(bench.task(), MINUTES).await;
+
+        let error = bench.failure();
+        assert!(error.contains("storage is unreachable"), "{error}");
+        assert_eq!(bench.broker.storage.lookups.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]

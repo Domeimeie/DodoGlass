@@ -164,7 +164,7 @@ struct Cli {
     #[arg(long, env = "TRANSCODER_KEEP_INPUT")]
     keep_input: bool,
 
-    /// Hang watchdog: seconds without progress from ffmpeg before a task is stopped as failed
+    /// Hang watchdog: seconds without progress from ffmpeg, or in storing its last files, before a task is stopped as failed
     #[arg(long, env = "TRANSCODER_STALL_TIMEOUT", default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
     stall_timeout: u64,
 
