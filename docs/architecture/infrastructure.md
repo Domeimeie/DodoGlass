@@ -171,12 +171,13 @@ What RustFS publishes for an upload of `sample.mp4` through the web console (sho
 RustFS wraps the **standard S3 event format** (`Records[].data`, the same as Amazon S3 and MinIO)
 in an envelope of its own (`EventName`, `Key`, `object_name`, `bucket_name`).
 
-| Observation | Consequence for the transcoder |
+| Observation | Consequence |
 |---|---|
 | `data.s3.bucket.name` + `data.s3.object.key` identify the video | Read those from the standard part, not the RustFS envelope, so the code also works with other S3 storage |
 | `Records` is a list | One message can carry several events; handle every entry |
 | The key is URL-encoded in the S3 format (`my movie.mp4` → `my+movie.mp4`) | Decode it before use |
 | `CompleteMultipartUpload`, eTag ending in `-2`: the browser uploaded in 2 parts | The event only comes once the **whole** upload is done, so a half-uploaded file is never transcoded. Large files are always uploaded in parts |
+| The same file uploaded again has the same eTag but a later `eventTime` (and `sequencer`, the modification time in hex nanoseconds); a message delivered twice is identical | The asset server tells the two apart by `eventTime` |
 | `size` is included | Known before reading a byte, e.g. for logging or limits |
 | No task id, no formats | Derive the id from the key; use the service's default formats |
 | `requestParameters` contains request headers, with secrets redacted | Not needed; don't log it in full |

@@ -192,5 +192,6 @@ diesel::table! {
         last_error -> Nullable<Text>,
         created_ms -> BigInt,
         updated_ms -> BigInt,
+        uploaded_ms -> Nullable<BigInt>,
     }
 }

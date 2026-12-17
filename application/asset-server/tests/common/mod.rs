@@ -23,17 +23,18 @@
 
 #![allow(dead_code)] // each test file uses a different part of the harness
 
+mod ingest;
 pub mod tmdb;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use asset_server::app::{App, Config};
 use asset_server::ports::broker::{BrokerSender, InMemoryBroker, RecordedTasks, Source};
-use asset_server::ports::clock::FakeClock;
+use asset_server::ports::clock::{Clock, FakeClock};
 use asset_server::ports::storage::Buckets;
 use axum::Router;
 use axum::body::Body;
@@ -48,6 +49,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
 
+use ingest::Ingest;
 use tmdb::FakeTmdb;
 
 /// A real event RustFS published (for an upload of `sample.mp4` to `ingest`).
@@ -71,8 +73,17 @@ pub struct TestApp {
     listener: JoinHandle<()>,
     /// The background TMDB worker, once [`TestApp::spawn_tmdb_worker`] ran.
     worker: Mutex<Option<JoinHandle<()>>>,
-    /// The eTag of the latest upload of each key.
-    etags: Arc<Mutex<HashMap<String, String>>>,
+    /// The latest upload of each key.
+    uploads: Uploads,
+}
+
+type Uploads = Arc<Mutex<HashMap<String, Upload>>>;
+
+#[derive(Clone)]
+struct Upload {
+    content: Vec<u8>,
+    etag: String,
+    event: Vec<u8>,
 }
 
 impl TestApp {
@@ -92,7 +103,7 @@ impl TestApp {
             NEXT_DB.fetch_add(1, Ordering::Relaxed)
         );
         let buckets = Buckets {
-            ingest: Arc::new(InMemory::new()),
+            ingest: Arc::new(Ingest::default()),
             final_: Arc::new(InMemory::new()),
             assets: Arc::new(InMemory::new()),
         };
@@ -113,7 +124,7 @@ impl TestApp {
         clock: Arc<FakeClock>,
         tmdb: Arc<FakeTmdb>,
         tasks: Arc<RecordedTasks>,
-        etags: Arc<Mutex<HashMap<String, String>>>,
+        uploads: Uploads,
     ) -> Self {
         let app = App::start(
             config.clone(),
@@ -131,7 +142,7 @@ impl TestApp {
             listener,
             worker: Mutex::new(None),
             tasks,
-            etags,
+            uploads,
             router: app.router(),
             app,
             buckets,
@@ -153,7 +164,7 @@ impl TestApp {
             listener,
             worker,
             tasks,
-            etags,
+            uploads,
             ..
         } = self;
         listener.abort();
@@ -163,7 +174,7 @@ impl TestApp {
         // Keep the in-memory database alive while the old app goes away.
         let keep = app.database();
         drop(app);
-        let restarted = Self::start_on(config, buckets, clock, tmdb, tasks, etags).await;
+        let restarted = Self::start_on(config, buckets, clock, tmdb, tasks, uploads).await;
         drop(keep);
         restarted
     }
@@ -195,23 +206,52 @@ impl TestApp {
     pub async fn upload(&self, key: &str) -> String {
         static CONTENT: AtomicU64 = AtomicU64::new(0);
         let content = format!("video {}", CONTENT.fetch_add(1, Ordering::Relaxed));
-        self.put(&self.buckets.ingest, key, content.as_bytes())
-            .await;
-        let etag = self
-            .buckets
-            .ingest
-            .head(&Path::parse(key).unwrap())
-            .await
-            .unwrap()
-            .e_tag
-            .unwrap();
-        self.etags
-            .lock()
-            .unwrap()
-            .insert(key.to_string(), etag.clone());
-        self.send(Source::Ingest, ingest_event(&[(key, &etag)]))
-            .await;
+        self.upload_content(key, content.into_bytes()).await
+    }
+
+    /// The same file as the latest upload of `key` is uploaded to it again:
+    /// the same eTag, but a new event. Advance the clock first.
+    pub async fn upload_same(&self, key: &str) -> String {
+        let content = self.latest_upload(key).content;
+        self.upload_content(key, content).await
+    }
+
+    async fn upload_content(&self, key: &str, content: Vec<u8>) -> String {
+        let etag = self.put_upload(key, content).await;
+        self.redeliver_upload(key).await;
         etag
+    }
+
+    /// `key` lands in `ingest`, but its event has not arrived (yet): it does
+    /// with [`redeliver_upload`](Self::redeliver_upload).
+    pub async fn upload_without_event(&self, key: &str) {
+        self.put_upload(key, b"a video without an event".to_vec())
+            .await;
+    }
+
+    async fn put_upload(&self, key: &str, content: Vec<u8>) -> String {
+        self.put(&self.buckets.ingest, key, &content).await;
+        let path = Path::parse(key).unwrap();
+        let etag = self.buckets.ingest.head(&path).await.unwrap().e_tag;
+        // Events carry the eTag without the quotes S3 puts around it.
+        let etag = etag.unwrap().trim_matches('"').to_string();
+        let upload = Upload {
+            content,
+            etag: etag.clone(),
+            event: ingest_event(key, &etag, self.clock.now_ms()),
+        };
+        self.uploads.lock().unwrap().insert(key.into(), upload);
+        etag
+    }
+
+    /// RustFS's event for the latest upload of `key` arrives (again).
+    pub async fn redeliver_upload(&self, key: &str) {
+        self.send(Source::Ingest, self.latest_upload(key).event)
+            .await;
+    }
+
+    fn latest_upload(&self, key: &str) -> Upload {
+        self.uploads.lock().unwrap()[key].clone()
     }
 
     /// `worker` publishes `accepted` for the latest upload of `key`.
@@ -264,7 +304,7 @@ impl TestApp {
 
     /// A job event for the latest upload of `key`, with `event`'s fields.
     pub fn job_event(&self, key: &str, worker: &str, event: Value) -> Value {
-        let etag = self.etags.lock().unwrap().get(key).cloned();
+        let etag = self.latest_upload(key).etag;
         let mut message = json!({
             "task": dodoglass_ids::task_id_from_key(key),
             "worker": worker,
@@ -449,22 +489,17 @@ impl TestApp {
     }
 }
 
-/// RustFS's event for new objects in `ingest`, one record per `(key, eTag)`,
-/// with the keys form-encoded the way S3 events carry them. Built from a real
-/// event RustFS published.
-pub fn ingest_event(objects: &[(&str, &str)]) -> Vec<u8> {
+/// RustFS's event for a new object in `ingest` at `at_ms`, with the key
+/// form-encoded the way S3 events carry it. Built from a real event RustFS
+/// published.
+pub fn ingest_event(key: &str, etag: &str, at_ms: i64) -> Vec<u8> {
+    let at = UNIX_EPOCH + Duration::from_millis(at_ms as u64);
     let mut event: Value = serde_json::from_str(RUSTFS_EVENT).unwrap();
-    let record = event["Records"][0].clone();
-    event["Records"] = objects
-        .iter()
-        .map(|(key, etag)| {
-            let mut record = record.clone();
-            record["object_name"] = json!(key);
-            record["data"]["s3"]["object"]["key"] = json!(form_encode(key));
-            record["data"]["s3"]["object"]["eTag"] = json!(etag);
-            record
-        })
-        .collect();
+    let record = &mut event["Records"][0];
+    record["object_name"] = json!(key);
+    record["data"]["eventTime"] = json!(humantime::format_rfc3339_millis(at).to_string());
+    record["data"]["s3"]["object"]["key"] = json!(form_encode(key));
+    record["data"]["s3"]["object"]["eTag"] = json!(etag);
     serde_json::to_vec(&event).unwrap()
 }
 

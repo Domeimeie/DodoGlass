@@ -5,6 +5,9 @@
 
 mod common;
 
+use std::time::Duration;
+
+use asset_server::ports::clock::Clock;
 use common::{TestApp, WORKER};
 use serde_json::{Value, json};
 
@@ -12,6 +15,8 @@ const MATRIX: &str = "movies/The Matrix (1999)/matrix.mkv";
 /// The task id of `MATRIX` (ADR 0004).
 const MATRIX_ID: &str = "movies_The_Matrix__1999__matrix-48c3476c";
 const CLIP: &str = "misc/clip.mp4";
+
+const MINUTE: Duration = Duration::from_secs(60);
 
 fn job_uri(id: &str) -> String {
     format!("/admin/jobs/{id}")
@@ -85,25 +90,24 @@ async fn completed_makes_it_done_and_its_media_file_ready() {
 #[tokio::test]
 async fn every_event_delivered_twice_changes_nothing_the_second_time() {
     let app = TestApp::start().await;
-    let etag = app.upload(MATRIX).await;
+    app.upload(MATRIX).await;
     let queued = job(&app).await;
 
-    app.advance(std::time::Duration::from_secs(60));
-    let upload = common::ingest_event(&[(MATRIX, &etag)]);
-    app.send(asset_server::ports::broker::Source::Ingest, upload)
-        .await;
+    app.advance(MINUTE);
+    app.redeliver_upload(MATRIX).await;
     assert_eq!(job(&app).await, queued);
 
     app.accept(MATRIX, WORKER).await;
     let running = job(&app).await;
-    app.advance(std::time::Duration::from_secs(60));
+    app.advance(MINUTE);
     app.accept(MATRIX, WORKER).await;
     assert_eq!(job(&app).await, running);
 
     app.complete(MATRIX, WORKER).await;
     let (done, movies) = (job(&app).await, app.get_json("/movies").await);
-    app.advance(std::time::Duration::from_secs(60));
+    app.advance(MINUTE);
     app.complete(MATRIX, WORKER).await;
+    app.redeliver_upload(MATRIX).await;
     assert_eq!(job(&app).await, done);
     assert_eq!(app.get_json("/movies").await, movies);
 }
@@ -164,6 +168,22 @@ async fn a_new_upload_of_the_same_key_starts_a_new_job_round() {
 }
 
 #[tokio::test]
+async fn the_event_of_an_older_upload_arriving_again_changes_nothing() {
+    let app = TestApp::start().await;
+    let old = app.upload(MATRIX).await;
+    let old = common::ingest_event(MATRIX, &old, app.clock.now_ms());
+    app.advance(MINUTE);
+    app.upload(MATRIX).await;
+    app.accept(MATRIX, WORKER).await;
+    let running = job(&app).await;
+
+    app.send(asset_server::ports::broker::Source::Ingest, old)
+        .await;
+
+    assert_eq!(job(&app).await, running);
+}
+
+#[tokio::test]
 async fn completed_for_an_older_version_does_not_place_it() {
     let app = TestApp::start().await;
     app.upload(MATRIX).await;
@@ -179,6 +199,115 @@ async fn completed_for_an_older_version_does_not_place_it() {
 
     assert_eq!(job(&app).await["state"], "queued");
     assert_eq!(app.get_json("/movies").await, json!([]));
+}
+
+// --- the same file uploaded again ---------------------------------------------
+
+#[tokio::test]
+async fn a_removed_media_file_comes_back_when_the_same_file_is_uploaded_again() {
+    let app = TestApp::start().await;
+    let etag = app.upload(MATRIX).await;
+    app.accept(MATRIX, WORKER).await;
+    app.complete(MATRIX, WORKER).await;
+    let uri = format!("/admin/media-files/{MATRIX_ID}");
+    let (status, _) = app.send_json("DELETE", &uri, json!({})).await;
+    assert!(status.is_success());
+    assert_eq!(app.get_json("/movies").await, json!([]));
+
+    app.advance(MINUTE);
+    assert_eq!(app.upload_same(MATRIX).await, etag);
+    let queued = job(&app).await;
+    assert_eq!(queued["state"], "queued");
+    assert_eq!(queued["attempt"], 1);
+    app.accept(MATRIX, WORKER).await;
+    assert_eq!(job(&app).await["state"], "running");
+    app.complete(MATRIX, WORKER).await;
+
+    assert_eq!(job(&app).await["state"], "done");
+    let movies = app.get_json("/movies").await;
+    assert_eq!(movies[0]["media_files"][0]["id"], MATRIX_ID);
+}
+
+#[tokio::test]
+async fn the_same_file_again_keeps_the_media_files_label_default_and_locked_fields() {
+    let app = TestApp::start().await;
+    app.finish_transcode("movies/The Matrix (1999)/cut.mkv")
+        .await;
+    app.finish_transcode(MATRIX).await;
+    let media_file = format!("/admin/media-files/{MATRIX_ID}");
+    app.send_json("PATCH", &media_file, json!({"label": "1080p"}))
+        .await;
+    let movie = app.get_json("/movies").await[0]["id"].clone();
+    for (method, uri, body) in [
+        ("PUT", format!("{media_file}/default"), json!({})),
+        (
+            "PATCH",
+            format!("/admin/movies/{movie}"),
+            json!({"description": "By hand"}),
+        ),
+    ] {
+        let (status, body) = app.send_json(method, &uri, body).await;
+        assert!(status.is_success(), "{method} {uri}: {status} {body}");
+    }
+    let before = app.get_json("/movies").await;
+
+    app.advance(MINUTE);
+    app.upload_same(MATRIX).await;
+    assert_eq!(job(&app).await["state"], "queued");
+    app.accept(MATRIX, WORKER).await;
+    app.complete(MATRIX, WORKER).await;
+
+    assert_eq!(job(&app).await["state"], "done");
+    assert_eq!(app.get_json("/movies").await, before);
+}
+
+#[tokio::test]
+async fn a_transcoder_that_dies_on_the_same_file_again_has_its_job_restarted() {
+    let app = TestApp::start().await;
+    app.finish_transcode(MATRIX).await;
+    app.advance(MINUTE);
+    let etag = app.upload_same(MATRIX).await;
+    app.accept(MATRIX, WORKER).await;
+
+    app.worker_gone(WORKER).await;
+
+    assert_eq!(job(&app).await["state"], "queued");
+    assert_eq!(job(&app).await["attempt"], 2);
+    assert_eq!(app.published_tasks(), [restart_task(&etag)]);
+}
+
+#[tokio::test]
+async fn accepted_before_its_upload_event_runs_and_the_late_event_changes_nothing() {
+    let app = TestApp::start().await;
+    app.upload_without_event(MATRIX).await;
+    app.accept(MATRIX, WORKER).await;
+    let running = job(&app).await;
+    assert_eq!(running["state"], "running");
+    assert_eq!(running["worker"], WORKER);
+
+    app.advance(MINUTE);
+    app.redeliver_upload(MATRIX).await;
+    assert_eq!(job(&app).await, running);
+
+    // From here on it is a job like any other: the same file again is a new round.
+    app.complete(MATRIX, WORKER).await;
+    app.advance(MINUTE);
+    app.upload_same(MATRIX).await;
+    assert_eq!(job(&app).await["state"], "queued");
+}
+
+/// As every job from before upload times were kept.
+#[tokio::test]
+async fn the_same_file_again_is_a_new_round_for_a_done_job_that_never_saw_an_upload_event() {
+    let app = TestApp::start().await;
+    app.upload_without_event(MATRIX).await;
+    app.accept(MATRIX, WORKER).await;
+    app.complete(MATRIX, WORKER).await;
+
+    app.advance(MINUTE);
+    app.upload_same(MATRIX).await;
+
+    assert_eq!(job(&app).await["state"], "queued");
 }
 
 // --- dead transcoders --------------------------------------------------------

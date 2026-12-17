@@ -100,8 +100,8 @@ stateDiagram-v2
 | Attempts | 3 per round; a restart is the next attempt. After the third ends without `completed`, the job is **Failed** with its last error |
 | Restart | checks that the upload is still in `ingest` with the job's eTag, then publishes `{bucket, key, etag}` on `dodoglass/transcode`; otherwise the job is **Closed**, with the reason |
 | Admin restart | `POST /admin/jobs/{id}/restart`: a new round, for a Failed, Closed or Queued job |
-| New version | an upload with another eTag starts a new round (Queued, attempt 1) |
-| Duplicates | an event changes a job only in the state it expects: `failed` and a last will only end an attempt Running on that worker; `completed` for an older version places nothing |
+| New upload | starts a new round (Queued, attempt 1), also when it is the same file again |
+| Duplicates | an upload event counts once: the same or an older `eventTime` than the job's changes nothing (the eTag can't tell, the same file has the same one). A job event changes a job only in the state it expects: `failed` and a last will only end an attempt Running on that worker; `completed` for an older version places nothing |
 
 Uploads whose job is not Done are not in the read API; admins see them in `GET /admin/jobs`.
 
@@ -279,7 +279,7 @@ erDiagram
 | `movie_metadata`, `show_metadata` | match state, retry backoff, TMDB fields, `locked_fields`, Rating (`rating`, `votes`, `rating_updated_ms`). No row: not looked up yet |
 | `season_metadata`, `episode_metadata` | the same for Seasons and Episodes (`matched`, `not_found`, `retrying`); Episodes also a Rating |
 | `movie_candidate`, `show_candidate` | the top 5 results of a Needs review |
-| `transcode_job` | one per upload: key, eTag, state, worker, attempt, last error |
+| `transcode_job` | one per upload: key, eTag, upload time, state, worker, attempt, last error |
 
 - The Default media file is a flag on the Media file, kept to one per owner by a partial unique
   index, so Movies and Episodes share one rule; so are Labels.

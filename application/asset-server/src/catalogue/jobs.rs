@@ -3,7 +3,7 @@
 //!
 //! | Event | Job |
 //! |---|---|
-//! | upload (new version) | Queued, attempt 1 |
+//! | a new upload | Queued, attempt 1 |
 //! | `accepted` | Running on that worker |
 //! | `completed` | Done (the caller places the Media file) |
 //! | `failed`, or the worker is gone | restarted while attempts are left, else Failed |
@@ -112,6 +112,7 @@ struct Row {
     last_error: Option<String>,
     created_ms: i64,
     updated_ms: i64,
+    uploaded_ms: Option<i64>,
 }
 
 impl Row {
@@ -124,6 +125,21 @@ impl Row {
             bucket: self.bucket.clone(),
             key: self.source_key.clone(),
             etag: self.etag.clone(),
+        }
+    }
+
+    /// Whether `input`, uploaded at `uploaded_ms`, is another upload than the
+    /// one this job is for, and not the event of the same one again (or of
+    /// an older one). The eTag alone cannot tell: the same file uploaded
+    /// again has the same one.
+    fn is_new_upload(&self, input: &ObjectVersion, uploaded_ms: Option<i64>) -> bool {
+        let other_version = self.etag.is_none() || self.etag != input.etag;
+        match (uploaded_ms, self.uploaded_ms) {
+            (Some(new), Some(known)) => new > known || (new == known && other_version),
+            // Opened without its upload event: that one was made before the
+            // job last changed.
+            (Some(new), None) => other_version || new > self.updated_ms,
+            (None, _) => other_version,
         }
     }
 
@@ -151,10 +167,12 @@ fn find(conn: &mut SqliteConnection, id: &str) -> Result<Option<Row>> {
 }
 
 /// A new job for `input` in `state`, or the job `id` made a new round for it.
+/// `uploaded_ms` is `None` if its upload event has not been seen.
 fn open(
     conn: &mut SqliteConnection,
     id: &str,
     input: &ObjectVersion,
+    uploaded_ms: Option<i64>,
     state: JobState,
     worker: Option<&str>,
     now: i64,
@@ -172,6 +190,7 @@ fn open(
             transcode_job::last_error.eq(None::<String>),
             transcode_job::created_ms.eq(now),
             transcode_job::updated_ms.eq(now),
+            transcode_job::uploaded_ms.eq(uploaded_ms),
         ))
         .on_conflict(transcode_job::id)
         .do_update()
@@ -185,6 +204,7 @@ fn open(
             transcode_job::restarts.eq(0),
             transcode_job::last_error.eq(None::<String>),
             transcode_job::updated_ms.eq(now),
+            transcode_job::uploaded_ms.eq(uploaded_ms),
         ))
         .execute(conn)?;
     Ok(())
@@ -216,17 +236,27 @@ fn attempt_ended(
 }
 
 impl Catalogue {
-    /// An upload in `ingest`: a new job, Queued; a new version of a known
-    /// upload starts a new round. The same version again changes nothing.
-    pub async fn upload_seen(&self, input: ObjectVersion) -> Result<()> {
+    /// An upload in `ingest`, made at `uploaded_ms`: a new job, Queued; for
+    /// a known key a new round, also if it is the same file again. The event
+    /// of the same upload again changes nothing.
+    pub async fn upload_seen(&self, input: ObjectVersion, uploaded_ms: Option<i64>) -> Result<()> {
         let id = task_id_from_key(&input.key);
         let now = self.clock.now_ms();
         self.db
             .run(move |conn| {
                 conn.transaction(|conn| {
                     match find(conn, &id)? {
-                        Some(row) if row.etag.is_some() && row.etag == input.etag => {}
-                        _ => open(conn, &id, &input, JobState::Queued, None, now)?,
+                        Some(row) if !row.is_new_upload(&input, uploaded_ms) => {
+                            if row.uploaded_ms.is_none() {
+                                diesel::update(transcode_job::table.find(&id))
+                                    .set(transcode_job::uploaded_ms.eq(uploaded_ms))
+                                    .execute(conn)?;
+                            }
+                        }
+                        _ => {
+                            let state = JobState::Queued;
+                            open(conn, &id, &input, uploaded_ms, state, None, now)?;
+                        }
                     }
                     Ok(())
                 })
@@ -242,7 +272,8 @@ impl Catalogue {
             .run(move |conn| {
                 conn.transaction(|conn| {
                     let Some(row) = find(conn, &id)? else {
-                        return open(conn, &id, &input, JobState::Running, Some(&worker), now);
+                        let state = JobState::Running;
+                        return open(conn, &id, &input, None, state, Some(&worker), now);
                     };
                     let same_version = row.etag == input.etag;
                     let state = row.state();
@@ -255,7 +286,8 @@ impl Catalogue {
                     }
                     if !same_version {
                         // A version the job had not heard of: a new round.
-                        return open(conn, &id, &input, JobState::Running, Some(&worker), now);
+                        let state = JobState::Running;
+                        return open(conn, &id, &input, None, state, Some(&worker), now);
                     }
                     diesel::update(transcode_job::table.find(&id))
                         .set((
@@ -288,7 +320,10 @@ impl Catalogue {
                         Some(row) if row.etag != input.etag => return Ok(false),
                         Some(row) if row.state() == JobState::Done => return Ok(false),
                         Some(_) => {}
-                        None => open(conn, &id, &input, JobState::Done, Some(&worker), now)?,
+                        None => {
+                            let state = JobState::Done;
+                            open(conn, &id, &input, None, state, Some(&worker), now)?;
+                        }
                     }
                     diesel::update(transcode_job::table.find(&id))
                         .set((

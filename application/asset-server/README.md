@@ -105,14 +105,16 @@ What `TestApp` offers:
 
 - **Inputs:** `finish_transcode(key)` (upload, `accepted` on `common::WORKER`, output in `final`,
   `completed`), or step by step: `upload(key)` (a new version in `ingest` and its event; returns the
-  eTag), `accept(key, worker)`, `complete(key, worker)`, `fail(key, worker, error)`,
-  `worker_gone(worker)` (its last will), `remove_upload(key)`; `start_retranscode(key)` (a re-upload
-  a transcoder has started on: old output removed), `lose_output(key)` (output deleted, then a
-  reconcile: Missing). Raw messages: `send_job_event(json)` (build one with
-  `job_event(key, worker, json!({"event": …}))`), `send(Source::Ingest, common::ingest_event(&[(key,
-  etag)]))`. `published_tasks()` lists the restarts published on `dodoglass/transcode`.
-  `put(&bucket, key, bytes)`, `delete_prefix(&bucket, prefix)` for the buckets (`buckets.ingest`,
-  `buckets.final_`, `buckets.assets` are `object_store` in memory).
+  eTag), `upload_same(key)` (the same file again: same eTag, new event; `advance` first),
+  `redeliver_upload(key)` (its event once more), `upload_without_event(key)`, `accept(key, worker)`,
+  `complete(key, worker)`, `fail(key, worker, error)`, `worker_gone(worker)` (its last will),
+  `remove_upload(key)`; `start_retranscode(key)` (a re-upload a transcoder has started on: old output
+  removed), `lose_output(key)` (output deleted, then a reconcile: Missing). Raw messages:
+  `send_job_event(json)` (build one with `job_event(key, worker, json!({"event": …}))`),
+  `send(Source::Ingest, common::ingest_event(key, etag, at_ms))`. `published_tasks()` lists the
+  restarts published on `dodoglass/transcode`. `put(&bucket, key, bytes)`, `delete_prefix(&bucket,
+  prefix)` for the buckets (`buckets.ingest`, `buckets.final_`, `buckets.assets`, in memory;
+  `ingest`'s eTags depend only on the content, as RustFS's do).
 - **TMDB:** `app.tmdb` is a `FakeTmdb` (`tests/common/tmdb.rs`), empty by default (every search
   finds nothing). `add_movie(common::tmdb::movie(603, "The Matrix", 1999))` (with a Rating:
   `MovieDetails { rating: tmdb::rated(8.2, 26_000), ..tmdb::movie(...) }`, the same for Shows),

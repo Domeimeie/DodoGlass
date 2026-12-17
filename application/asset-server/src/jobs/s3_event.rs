@@ -4,6 +4,8 @@
 //! envelope of its own. Only the standard part is read, as the transcoder
 //! does, so this also works with other S3 storage.
 
+use std::time::UNIX_EPOCH;
+
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 
@@ -14,6 +16,10 @@ pub struct Object {
     /// URL-decoded.
     pub key: String,
     pub etag: Option<String>,
+    /// When it was uploaded (`eventTime`, epoch ms): the same in every
+    /// delivery of one event, later for a new upload. (RustFS's `sequencer`
+    /// says the same: the object's modification time.)
+    pub uploaded_ms: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -29,6 +35,8 @@ struct Record {
 
 #[derive(Deserialize)]
 struct EventData {
+    #[serde(rename = "eventTime")]
+    event_time: Option<String>,
     s3: S3Entity,
 }
 
@@ -61,8 +69,15 @@ pub fn objects(payload: &[u8]) -> Result<Vec<Object>, String> {
             bucket: r.data.s3.bucket.name,
             key: decode_key(&r.data.s3.object.key),
             etag: r.data.s3.object.etag.filter(|e| !e.is_empty()),
+            uploaded_ms: r.data.event_time.as_deref().and_then(epoch_ms),
         })
         .collect())
+}
+
+/// `2026-12-17T16:36:46.919Z` in epoch milliseconds.
+fn epoch_ms(time: &str) -> Option<i64> {
+    let at = humantime::parse_rfc3339(time).ok()?;
+    i64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
 }
 
 /// S3 event keys are form-encoded: "my+movie%282%29.mp4" -> "my movie(2).mp4".

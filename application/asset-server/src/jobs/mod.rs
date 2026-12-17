@@ -101,13 +101,16 @@ impl Jobs {
             if !is_video_name(&object.key) {
                 continue;
             }
-            info!(key = %object.key, "upload: job queued");
+            info!(key = %object.key, "upload");
             self.catalogue
-                .upload_seen(ObjectVersion {
-                    bucket: object.bucket,
-                    key: object.key,
-                    etag: object.etag,
-                })
+                .upload_seen(
+                    ObjectVersion {
+                        bucket: object.bucket,
+                        key: object.key,
+                        etag: object.etag,
+                    },
+                    object.uploaded_ms,
+                )
                 .await?;
         }
         Ok(())

@@ -164,6 +164,7 @@ that delivers them to a player, the user accounts and the frontends are
 **Restarting** means: the asset server checks that the original is still in `ingest` and publishes it
 on `dodoglass/transcode`; any transcoder takes it and starts from the beginning. After **three failed
 attempts** the job is **Failed** and waits for an admin. If the original is gone, it is **Closed**.
+Uploading again, even the same file, always starts over with three new attempts.
 
 **Not covered yet:**
 
@@ -171,8 +172,6 @@ attempts** the job is **Failed** and waits for an admin. If the original is gone
   ([#27](https://github.com/Domeimeie/DodoGlass/issues/27)).
 - If the broker and the transcoder go down together, the job stays Running
   ([#27](https://github.com/Domeimeie/DodoGlass/issues/27)).
-- A deleted video doesn't come back when the same file is uploaded again; use another file name
-  ([#30](https://github.com/Domeimeie/DodoGlass/issues/30)).
 
 ## The states at a glance
 
