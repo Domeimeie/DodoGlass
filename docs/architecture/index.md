@@ -12,7 +12,8 @@ of Movies and Shows with metadata from TMDB.
 | [Architecture](architecture.md) | How the parts fit together; what is built and what is planned |
 | [Asset server](asset-server.md) | The catalogue: upload layout, how a video gets in, metadata, API |
 | [Transcoder](transcoder.md) | From upload to HLS and DASH |
-| [Infrastructure](infrastructure.md) | RustFS, Mosquitto, the gateway, buckets, topics and event rules |
+| [Gateway](gateway.md) | The frontends' one address: what passes, settings, security |
+| [Infrastructure](infrastructure.md) | RustFS, Mosquitto, buckets, topics and event rules |
 | [Efficiency](efficiency.md) | Why the transcoder never stores a video on its own disk |
 
 ## While `go-task dev` runs

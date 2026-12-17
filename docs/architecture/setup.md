@@ -173,23 +173,8 @@ transcoder (`kill -9`) while it works to see its job restarted on another.
 
 ## 8. Use the gateway
 
-The frontends use one address for everything, the [gateway](infrastructure.md#gateway-infragateway), and
-need the asset server running:
-
-| From | Address |
-|---|---|
-| this computer | <http://localhost:8088/api/movies> |
-| the home network | `http://<this computer's address>:8088` (`hostname -I` prints it) |
-| the Android emulator | `http://10.0.2.2:8088` |
-
-A manifest key from the read API is a path on it: `http://localhost:8088/final/…/hls/master.m3u8` plays
-in VLC. `go-task infra:check-gateway` checks what the gateway lets through and refuses.
-
-**Only this computer** (the emulator still works): put `GATEWAY_LISTEN=127.0.0.1:8088` into
-`infra/.env` (git-ignored) and run `go-task infra:up`.
-
-**Docker Engine** (the packages of step 1) instead of Docker Desktop: the asset server needs
-[another address](infrastructure.md#networking).
+The frontends use one address for everything, <http://localhost:8088/api/movies> on this computer. The
+addresses for a phone or the emulator, and how to limit it to this computer: [Gateway](gateway.md).
 
 ## Everyday use
 
@@ -233,8 +218,8 @@ All from the repository root:
 | `Task "asset-server:serve" does not exist` | Run it from the repository root, or `go-task serve` inside `application/asset-server/` |
 | Asset server: `cannot listen on 127.0.0.1:8090` | Another asset server is already running, or another program uses the port: stop it, or `--http-addr 127.0.0.1:8091` |
 | `http://127.0.0.1:8090` does not answer | The asset server is not running: `go-task dev` (or `go-task asset-server:serve`) |
-| Gateway: 502 | The service behind it is down: the asset server for `/api/…`, RustFS for `/final/…`. With Docker Engine, see [Networking](infrastructure.md#networking) |
-| Gateway: `404 page not found` | Not on its [allowlist](infrastructure.md#gateway-infragateway). Other 404s come from the service behind it |
+| Gateway: 502 | The service behind it is down: the asset server for `/api/…`, RustFS for `/final/…`. With Docker Engine, see [Gateway](gateway.md#settings) |
+| Gateway: `404 page not found` | Not on its [allowlist](gateway.md#what-passes). Other 404s come from the service behind it |
 | `port is already allocated` for 8088 | Another program uses it: `GATEWAY_LISTEN=8089` in `infra/.env`, then `go-task infra:up` |
 | Gateway not reachable from another device | `GATEWAY_LISTEN` is set to `127.0.0.1`, or the firewall blocks port 8088 |
 | A Movie or Show has no description or poster | No `ASSETS_TMDB_API_KEY` (see step 6), or it is in `/admin/needs-review`: name or year differ from TMDB's |

@@ -36,7 +36,7 @@ flowchart TB
 
 The **API gateway** (Traefik) is the frontends' one address; finished videos come straight from storage,
 with no login yet ([ADR 0010](adr/0010-traefik-gateway-videos-straight-from-storage.md),
-[routes](infrastructure.md#gateway-infragateway)). Planned: a **User service** the gateway asks for the
+[Gateway](gateway.md)). Planned: a **User service** the gateway asks for the
 login, and a **Playback service** for transcoding on demand.
 
 The **Asset server** combines the planned Library and Metadata services. Planned: a **Scheduler**

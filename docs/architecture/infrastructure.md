@@ -12,7 +12,7 @@ Setting it up: [Setup](setup.md). Files: `infra/`.
 |---|---|---|---|
 | Object storage | [RustFS](https://github.com/rustfs/rustfs) 1.0.4 | Stores the videos in buckets; S3-compatible API. Plays the **Media storage** of the [system architecture](architecture.md) | `9000` S3 API, `9001` web console |
 | MQTT broker | [Eclipse Mosquitto](https://mosquitto.org) 2.1.2 | Passes messages from publishers to subscribers by topic | `1883` |
-| Gateway | [Traefik](https://traefik.io/traefik/) 3.8.2 | The frontends' one address: read API and finished videos ([routes](#gateway-infragateway)) | `8088` |
+| Gateway | [Traefik](https://traefik.io/traefik/) 3.8.2 | The frontends' one address: read API and finished videos ([Gateway](gateway.md)) | `8088` |
 | Setup job | AWS CLI 2.39.5 | Runs once on start ([`init.sh`](#setup-as-code-infrainitsh)), then exits. Also used by `go-task infra:upload` / `infra:ls` | – |
 
 ### Terms
@@ -69,19 +69,8 @@ The bucket `assets` holds the asset server's images.
 Inside a container, `localhost` is the container itself, so containers reach each other by service
 name (`mosquitto`, `rustfs`); the ports are published to the host for the native services.
 
-The gateway goes the other way, from a container to a native service:
-
-```mermaid
-flowchart TB
-    App["Frontend"] -->|":8088"| G["Gateway<br/>(Docker)"]
-    G -->|"rustfs:9000"| R[("RustFS<br/>(Docker)")]
-    G -->|"host.docker.internal:8090"| A["Asset server<br/>(native)"]
-```
-
-With Docker Desktop, `host.docker.internal` reaches the asset server on `127.0.0.1`. With **Docker
-Engine** it is the host's address on Docker's bridge, where nothing listens by default: start the asset
-server with `--http-addr 172.17.0.1:8090` (the address `ip -4 addr show docker0` prints). Its own pages
-are then at that address too. (Not tried yet.) Don't use `0.0.0.0`: it opens the admin API to the network.
+The gateway goes the other way, from a container to the native asset server:
+[Gateway](gateway.md#settings).
 
 ## Configuration
 
@@ -102,28 +91,6 @@ allow_anonymous true
 
 Without a config file, Mosquitto 2.x only accepts connections from its own container. These lines
 open it to the other containers and the host, without login. **Development only.**
-
-### Gateway: `infra/gateway/`
-
-`traefik.yml` holds the start-up settings (no dashboard), `routes/gateway.yml` what is let through. A
-changed route applies at once; after changing `traefik.yml`, `docker compose restart gateway` in
-`infra/`.
-
-| Path, `GET` and `HEAD` only | Goes to |
-|---|---|
-| `/api/movies…`, `/api/shows…`, `/api/images…` | asset server, without `/api` |
-| `/final/<file>` | RustFS: a manifest key of the read API is a path here |
-| anything else | 404 |
-
-- Path segments hold only letters, digits, `.`, `_` and `-`, and don't start with a dot: why, and what a
-  login will need, is in [ADR 0010](adr/0010-traefik-gateway-videos-straight-from-storage.md).
-- A service that is down gives 502 until it is back.
-- `go-task infra:check-gateway` checks what is let through and what is refused.
-
-| Variable (shell or `infra/.env`) | Default | Meaning |
-|---|---|---|
-| `GATEWAY_LISTEN` | `8088`: the whole network | `127.0.0.1:8088`: only this computer |
-| `GATEWAY_ASSET_SERVER_URL` | `http://host.docker.internal:8090` | where the asset server is |
 
 ### RustFS event targets (environment variables)
 
@@ -223,7 +190,7 @@ in an envelope of its own (`EventName`, `Key`, `object_name`, `bucket_name`).
 
 ## Open points
 
-- **No login** at the gateway, and RustFS's port is open next to it ([ADR 0010](adr/0010-traefik-gateway-videos-straight-from-storage.md)).
+- **No login** anywhere, and every port is open to the home network ([Gateway](gateway.md#security)).
 - **Credentials.** `rustfsadmin`/`rustfsadmin` are RustFS's public defaults, and Mosquitto allows
   anonymous clients. Fine on a developer machine; a real deployment would use secrets from the
   environment and a broker with login and TLS.

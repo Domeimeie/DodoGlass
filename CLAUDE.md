@@ -17,6 +17,7 @@ Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/ag
 ## Documentation
 
 - Every change updates the docs it affects (`docs/architecture/`, READMEs, `GLOSSARY.md`, ADRs) in the same piece of work.
+- When an agent reports back, bring the docs up to date before anything else: check that its change is fully described (and nothing described that changed), and give a new component its own page.
 - Keep docs concise: state what is true now and why, once. No history of how it got there (that is git's and the ADRs' job), no restating what another page already says (link it), no padding. Prefer a short table or list over paragraphs.
 - Diagrams: small and narrow (the docs page is narrow); one question per diagram.
 

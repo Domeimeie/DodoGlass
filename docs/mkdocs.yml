@@ -8,6 +8,7 @@ nav:
   - Architecture: architecture.md
   - Transcoder: transcoder.md
   - Asset server: asset-server.md
+  - Gateway: gateway.md
   - Infrastructure: infrastructure.md
   - Efficiency: efficiency.md
   - Setup: setup.md

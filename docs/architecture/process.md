@@ -140,7 +140,7 @@ Every endpoint can be tried at <http://127.0.0.1:8090/api-docs>.
 
 26. The **gateway** is the frontends' one address: the read API under `/api/…`, and each manifest under
     its path, `/final/…`. A player opens the manifest and fetches segment after segment, straight from
-    RustFS ([Gateway](infrastructure.md#gateway-infragateway)).
+    RustFS ([Gateway](gateway.md)).
 
 *See it:* <http://localhost:8088/api/movies>. User accounts and the frontends are
 [planned](architecture.md).
