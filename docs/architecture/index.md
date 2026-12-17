@@ -8,6 +8,7 @@ of Movies and Shows with metadata from TMDB.
 | Page | For |
 |---|---|
 | [Setup](setup.md) | A new machine, and the **quick start** (`go-task dev`) |
+| [The whole process](process.md) | One video from upload to catalogue, step by step |
 | [Architecture](architecture.md) | How the parts fit together; what is built and what is planned |
 | [Asset server](asset-server.md) | The catalogue: upload layout, how a video gets in, metadata, API |
 | [Transcoder](transcoder.md) | From upload to HLS and DASH |

@@ -60,7 +60,7 @@ sequenceDiagram
 
 - **Steps 1–2:** each subscribes in its own group (`$share/transcoders/…`, `$share/assets/…`), so
   one transcoder takes each upload, and transcoding does not need the asset server.
-- **Steps 4 and 7:** the transcoder waits for the broker's confirmation of each job event
+- **Steps 3 and 5:** the transcoder waits for the broker's confirmation of each job event
   ([Transcoder](transcoder.md#jobs-and-restarts)).
 - **One MQTT connection** for uploads, job events and worker registrations (`dodoglass/workers/+`),
   with a persistent session (`--mqtt-session-expiry`, default 1 day): the broker keeps the messages
@@ -203,9 +203,9 @@ server can exceed TMDB's limits on its own.
 
 ```mermaid
 flowchart LR
-    P1["1. new"] --> W["worker"]
-    P2["2. retry"] --> W
-    P3["3. Rating"] --> W
+    P1["1 · new"] --> W["worker"]
+    P2["2 · retry"] --> W
+    P3["3 · Rating"] --> W
     W --> L["rate<br/>limiter"]
     Admin["admin<br/>action"] -->|"first"| L
     L --> TMDB(["TMDB"])

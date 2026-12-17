@@ -4,6 +4,7 @@ site_dir: site
 
 nav:
   - Home: index.md
+  - The whole process: process.md
   - Architecture: architecture.md
   - Transcoder: transcoder.md
   - Asset server: asset-server.md
@@ -25,11 +26,16 @@ theme:
   name: readthedocs
 
 markdown_extensions:
+  # Ordered lists keep the number they start with (process.md counts through its sections)
+  - sane_lists
   - pymdownx.superfences:
       custom_fences:
         - name: mermaid
           class: mermaid
           format: !!python/name:pymdownx.superfences.fence_div_format
+
+extra_css:
+  - extra.css
 
 extra_javascript:
   - https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js
