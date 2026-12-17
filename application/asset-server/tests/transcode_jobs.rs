@@ -7,6 +7,7 @@ mod common;
 
 use std::time::Duration;
 
+use asset_server::ports::broker::Source;
 use asset_server::ports::clock::Clock;
 use common::{TestApp, WORKER};
 use serde_json::{Value, json};
@@ -138,8 +139,7 @@ async fn job_events_that_cannot_be_read_are_acknowledged_and_change_nothing() {
     let queued = job(&app).await;
 
     app.send_job_event(json!({"event": "accepted"})).await;
-    app.send(asset_server::ports::broker::Source::Ingest, b"{".to_vec())
-        .await;
+    app.send(Source::Ingest, b"{".to_vec()).await;
     // A transcoder on the mock PubSub: its input is a local file.
     app.send_job_event(json!({
         "event": "accepted", "task": MATRIX_ID, "worker": "w",
@@ -177,8 +177,7 @@ async fn the_event_of_an_older_upload_arriving_again_changes_nothing() {
     app.accept(MATRIX, WORKER).await;
     let running = job(&app).await;
 
-    app.send(asset_server::ports::broker::Source::Ingest, old)
-        .await;
+    app.send(Source::Ingest, old).await;
 
     assert_eq!(job(&app).await, running);
 }
@@ -407,13 +406,231 @@ async fn a_registration_is_not_a_last_will() {
     app.accept(MATRIX, WORKER).await;
 
     app.send(
-        asset_server::ports::broker::Source::Worker(WORKER.into()),
+        Source::Worker(WORKER.into()),
         br#"{"id":"transcoder-1","pid":1,"slots":2,"started_ms":1,"version":"0.1.0"}"#.to_vec(),
     )
     .await;
 
     assert_eq!(job(&app).await["state"], "running");
     assert!(app.published_tasks().is_empty());
+}
+
+// --- the job check: transcoders gone without a last will -----------------------
+
+#[tokio::test]
+async fn a_job_whose_transcoder_went_down_with_the_broker_is_restarted() {
+    let app = TestApp::start().await;
+    app.register("transcoder-1", 4).await;
+    let etag = app.upload(MATRIX).await;
+    app.accept(MATRIX, "transcoder-1").await;
+
+    app.restart_broker().await;
+    app.register("transcoder-2", 4).await;
+    app.check_jobs_for(MINUTE).await;
+    assert_eq!(job(&app).await["state"], "running"); // it may still come back
+    app.check_jobs_for(MINUTE).await;
+
+    let restarted = job(&app).await;
+    assert_eq!(restarted["state"], "queued");
+    assert_eq!(restarted["attempt"], 2);
+    assert_eq!(restarted["last_error"], "transcoder transcoder-1 is gone");
+    assert_eq!(app.published_tasks(), [restart_task(&etag)]);
+}
+
+#[tokio::test]
+async fn a_transcoder_that_only_reconnects_keeps_its_job() {
+    let app = TestApp::start().await;
+    app.register(WORKER, 4).await;
+    app.upload(MATRIX).await;
+    app.advance(MINUTE);
+    app.accept(MATRIX, WORKER).await;
+
+    app.restart_broker().await;
+    app.check_jobs_for(MINUTE).await;
+    app.register(WORKER, 4).await;
+    app.check_jobs_for(60 * MINUTE).await;
+
+    assert_eq!(job(&app).await["state"], "running");
+    assert!(app.published_tasks().is_empty());
+}
+
+#[tokio::test]
+async fn after_an_asset_server_restart_only_jobs_of_missing_transcoders_are_restarted() {
+    let app = TestApp::start().await;
+    app.upload(MATRIX).await;
+    app.accept(MATRIX, "transcoder-1").await;
+    app.upload(CLIP).await;
+    app.accept(CLIP, "transcoder-2").await;
+
+    let app = app.restart().await; // transcoder-1 died meanwhile, its last will got lost
+    app.register("transcoder-2", 4).await;
+    app.check_jobs_for(5 * MINUTE).await;
+
+    assert_eq!(job(&app).await["attempt"], 2);
+    let clip = job_uri(&dodoglass_ids::task_id_from_key(CLIP));
+    assert_eq!(app.get_json(&clip).await["state"], "running");
+}
+
+#[tokio::test]
+async fn a_new_process_under_the_same_name_does_not_back_the_old_ones_job() {
+    let app = TestApp::start().await;
+    app.register(WORKER, 4).await;
+    app.upload(MATRIX).await;
+    app.accept(MATRIX, WORKER).await;
+
+    app.restart_broker().await;
+    app.kill_silently(WORKER);
+    app.advance(MINUTE);
+    app.register(WORKER, 4).await;
+    app.check_jobs().await;
+    assert_eq!(job(&app).await["attempt"], 2);
+    assert_eq!(app.published_tasks().len(), 1);
+
+    app.advance(MINUTE);
+    app.accept(MATRIX, WORKER).await;
+    app.check_jobs_for(60 * MINUTE).await;
+    assert_eq!(job(&app).await["state"], "running");
+}
+
+#[tokio::test]
+async fn while_the_broker_is_away_nothing_is_decided() {
+    let app = TestApp::start().await;
+    app.register(WORKER, 4).await;
+    app.upload(MATRIX).await;
+    app.accept(MATRIX, WORKER).await;
+    app.upload(CLIP).await;
+
+    app.send(Source::Disconnected, Vec::new()).await;
+    app.check_jobs_for(60 * MINUTE).await;
+
+    assert_eq!(job(&app).await["state"], "running");
+    assert!(app.published_tasks().is_empty());
+}
+
+// --- the job check: lost uploads ------------------------------------------------
+
+#[tokio::test]
+async fn an_upload_made_while_no_transcoder_runs_goes_out_once_one_registers() {
+    let app = TestApp::start().await;
+    let etag = app.upload(MATRIX).await;
+    app.check_jobs_for(60 * MINUTE).await;
+    assert!(app.published_tasks().is_empty()); // it would be lost again
+
+    app.register(WORKER, 4).await;
+    app.check_jobs_for(2 * MINUTE).await;
+
+    assert_eq!(app.published_tasks()[0], restart_task(&etag));
+    let queued = job(&app).await;
+    assert_eq!(queued["state"], "queued");
+    assert_eq!(queued["attempt"], 1); // not a failed attempt
+    assert_eq!(queued["restarts"], 0);
+    assert_eq!(queued["last_error"], Value::Null);
+}
+
+#[tokio::test]
+async fn an_upload_whose_transcoder_died_before_accepted_goes_to_another() {
+    let app = TestApp::start().await;
+    app.register("transcoder-1", 4).await;
+    app.register("transcoder-2", 4).await;
+    let etag = app.upload(MATRIX).await;
+    app.worker_gone("transcoder-1").await;
+
+    app.check_jobs_for(MINUTE).await;
+
+    assert_eq!(app.published_tasks(), [restart_task(&etag)]);
+    app.accept(MATRIX, "transcoder-2").await;
+    app.check_jobs_for(60 * MINUTE).await;
+    assert_eq!(app.published_tasks().len(), 1);
+}
+
+#[tokio::test]
+async fn an_upload_just_made_is_not_published_again() {
+    let app = TestApp::start().await;
+    app.register(WORKER, 4).await;
+    app.advance(60 * MINUTE);
+    app.upload(MATRIX).await;
+
+    app.check_jobs().await;
+
+    assert!(app.published_tasks().is_empty());
+}
+
+#[tokio::test]
+async fn a_job_waiting_for_a_busy_transcoder_is_not_published_again() {
+    let app = TestApp::start().await;
+    app.register("transcoder-1", 1).await;
+    app.register("transcoder-2", 1).await; // idle, but the broker may have chosen the other
+    app.upload(CLIP).await;
+    app.accept(CLIP, "transcoder-1").await;
+    app.upload(MATRIX).await;
+    app.check_jobs_for(60 * MINUTE).await;
+    assert!(app.published_tasks().is_empty());
+
+    // The busy one is done; the job it was holding up is about to start.
+    app.complete(CLIP, "transcoder-1").await;
+    app.check_jobs().await;
+    assert!(app.published_tasks().is_empty());
+    app.accept(MATRIX, "transcoder-1").await;
+    app.check_jobs_for(60 * MINUTE).await;
+    assert!(app.published_tasks().is_empty());
+}
+
+#[tokio::test]
+async fn a_re_upload_waiting_for_the_transcoder_of_the_version_before_is_not_published_again() {
+    let app = TestApp::start().await;
+    app.register(WORKER, 1).await;
+    app.upload(MATRIX).await;
+    app.accept(MATRIX, WORKER).await;
+
+    app.advance(MINUTE);
+    let old = app.job_event(
+        MATRIX,
+        WORKER,
+        json!({"event": "failed", "error": "replaced"}),
+    );
+    app.upload(MATRIX).await;
+    assert_eq!(job(&app).await["worker"], Value::Null);
+    app.check_jobs_for(60 * MINUTE).await;
+    assert!(app.published_tasks().is_empty());
+
+    // The old version's attempt ends, and the new upload never starts: it was lost.
+    app.send_job_event(old).await;
+    app.check_jobs().await;
+    assert!(app.published_tasks().is_empty());
+    app.check_jobs_for(MINUTE).await;
+    assert_eq!(app.published_tasks().len(), 1);
+}
+
+#[tokio::test]
+async fn a_lost_job_whose_upload_is_gone_is_closed() {
+    let app = TestApp::start().await;
+    app.register(WORKER, 4).await;
+    app.upload(MATRIX).await;
+    app.remove_upload(MATRIX).await;
+
+    app.check_jobs_for(MINUTE).await;
+
+    assert_eq!(job(&app).await["state"], "closed");
+    assert!(app.published_tasks().is_empty());
+}
+
+#[tokio::test]
+async fn broker_and_only_transcoder_down_together_the_job_waits_for_the_next_one() {
+    let app = TestApp::start().await;
+    app.register("transcoder-1", 4).await;
+    app.upload(MATRIX).await;
+    app.accept(MATRIX, "transcoder-1").await;
+
+    app.restart_broker().await;
+    app.check_jobs_for(10 * MINUTE).await;
+    assert_eq!(job(&app).await["state"], "queued");
+    assert_eq!(job(&app).await["attempt"], 2);
+    assert!(app.published_tasks().is_empty());
+
+    app.register("transcoder-2", 4).await;
+    app.check_jobs_for(2 * MINUTE).await;
+    assert!(!app.published_tasks().is_empty());
+    assert_eq!(job(&app).await["attempt"], 2);
 }
 
 // --- failed attempts ---------------------------------------------------------

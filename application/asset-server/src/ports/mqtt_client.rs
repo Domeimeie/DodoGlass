@@ -68,19 +68,22 @@ pub(super) async fn connect(
 
 impl Subscribed {
     /// Keeps the connection up: reconnects after an error, subscribes again
-    /// after each reconnect (in case the session expired meanwhile) and
-    /// calls `reconnected`, and hands each message to `received` until it
-    /// returns `false` (its listener stopped).
+    /// after each reconnect (in case the session expired meanwhile), tells
+    /// `connection` when it is lost (`false`) and back (`true`), and hands
+    /// each message to `received` until it returns `false` (its listener
+    /// stopped).
     pub async fn run(
         mut self,
-        mut reconnected: impl FnMut(),
+        mut connection: impl FnMut(bool),
         mut received: impl FnMut(Publish) -> bool,
     ) {
+        let mut connected = true;
         loop {
             match self.eventloop.poll().await {
                 Ok(Event::Incoming(Packet::ConnAck(_))) => {
                     info!("reconnected to MQTT broker");
-                    reconnected();
+                    connected = true;
+                    connection(true);
                     subscribe(&self.client, &self.subscriptions);
                 }
                 Ok(Event::Incoming(Packet::Publish(publish))) => {
@@ -92,6 +95,9 @@ impl Subscribed {
                 Ok(_) => {}
                 Err(e) => {
                     warn!(error = %e, "MQTT connection lost, reconnecting");
+                    if std::mem::take(&mut connected) {
+                        connection(false);
+                    }
                     tokio::time::sleep(RECONNECT_DELAY).await;
                 }
             }

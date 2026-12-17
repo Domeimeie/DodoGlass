@@ -188,8 +188,6 @@ in an envelope of its own (`EventName`, `Key`, `object_name`, `bucket_name`).
   anonymous clients. Fine on a developer machine; a real deployment would use secrets from the
   environment and a broker with login and TLS.
 - **Lost events.** If the broker is down when a video is uploaded, the event can be lost. RustFS can
-  buffer events on disk (`RUSTFS_NOTIFY_MQTT_QUEUE_DIR_PRIMARY`); not configured yet. Uploads and
-  restarts published while no transcoder is connected, and those a transcoder held but had not
-  `accepted` when it died, are lost too (the job stays Queued; restart it by hand). Job events
-  are not lost: the transcoder waits for their confirmation, and the asset server's persistent
-  session keeps them while it is down.
+  buffer events on disk (`RUSTFS_NOTIFY_MQTT_QUEUE_DIR_PRIMARY`); not configured yet. Everything
+  else recovers: the [job check](asset-server.md#transcode-jobs) publishes uploads again that no
+  transcoder received, and job events are confirmed and kept for the asset server while it is down.

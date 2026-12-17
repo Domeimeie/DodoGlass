@@ -36,6 +36,7 @@ read access token in `ASSETS_TMDB_API_KEY`, e.g. in a git-ignored `.env` in this
 | `--s3-endpoint`, `--s3-access-key`, `--s3-secret-key`, `--s3-region` | region `us-east-1` | required, except the region |
 | `--ingest-bucket`, `--final-bucket`, `--assets-bucket` | `ingest`, `final`, `assets` | `ingest` is only checked before a restart |
 | `--reconcile-interval` | `300` | seconds between two checks of `final` |
+| `--job-check-interval` | `1m` | between two checks for stuck Transcode jobs |
 | `--tmdb-api-key`, `--tmdb-language` | none, `en-US` | |
 | `--tmdb-concurrency`, `--tmdb-rate` | `4`, `20` | TMDB requests in flight, started per second |
 | `--rating-max-age`, `--rating-sweep-interval` | `7d`, `1h` | |
@@ -50,7 +51,7 @@ Tasks (`go-task <name>` here, `go-task asset-server:<name>` from the root): `tes
 |---|---|
 | `catalogue/` | the core; everything else goes through it. Placement (`placement.rs`), Transcode jobs (`jobs.rs`), Media file states, Labels and the default (`media_files.rs`), what viewers see (`movies.rs`, `shows.rs`), Unassigned (`unassigned.rs`), match state and due lookups (`match_state.rs`, `lookups.rs`), Locked fields (`metadata.rs`, `show_metadata.rs`), Ratings (`ratings.rs`), admin edits (`corrections.rs`, `admin.rs`, `hidden.rs`) |
 | `ports/` | the broker (`broker.rs`; MQTT in `mqtt_broker.rs`, `mqtt_client.rs`), buckets (`storage.rs`), the clock (`clock.rs`; a fake one moves forward instead of waiting), TMDB (`tmdb.rs`; 429 is `RateLimited`) |
-| `jobs/` | the job listener (ADR 0008): messages → `catalogue/jobs.rs`, placing on `completed`, restarts; ack after handling |
+| `jobs/` | the job listener (ADR 0008): messages → `catalogue/jobs.rs`, placing on `completed`, restarts; ack after handling. Stuck jobs (`check.rs`), who is registered (`workers.rs`) |
 | `reconcile.rs` | manifests in `final` → Missing or Ready again |
 | `queue/` | the TMDB queue (ADR 0007): jobs by priority (`mod.rs`), the worker and the rating sweep (`worker.rs`), the rate limiter (`limiter.rs`) |
 | `matcher/` | TMDB lookups and image downloads (`mod.rs`), one queue job (`jobs.rs`), Ratings (`ratings.rs`), the lookups an admin asks for (`admin.rs`) |
@@ -130,6 +131,10 @@ What `TestApp` offers:
   ...), `requests()` (the same with `at_ms`, when each started by the fake clock),
   `max_in_flight()`. Each fake request stays in flight for a few turns of the runtime, so that
   concurrent ones overlap.
+- **Transcoders and the job check:** `register(worker, slots)` (again after a reconnect: the same
+  process), `kill_silently(worker)` (no last will; registering again is a new process),
+  `restart_broker()` (it forgets every registration), `check_jobs()` (one check),
+  `check_jobs_for(duration)` (the clock moves on, with a check every minute).
 - **Triggers:** `reconcile()`, `drain_tmdb_queue()` (works the TMDB queue off until it is empty:
   the entries placed since, due retries, queued Ratings; nothing runs it otherwise),
   `sweep_ratings()` (one rating sweep: queues every Rating older than the maximum age, oldest first;

@@ -9,11 +9,15 @@
 //! | `completed` | Done; the Media file is placed as Ready, its entries queued for TMDB |
 //! | `failed`, a worker's last will | restart on `dodoglass/transcode` while attempts are left, else Failed |
 //!
+//! What no message tells, the job check finds out ([`check`]).
+//!
 //! Each message is acknowledged once handled; one that could not be handled
 //! (database, storage, broker) is not, so it comes again. Handling the same
 //! message twice changes nothing.
 
+mod check;
 mod s3_event;
+mod workers;
 
 use std::sync::Arc;
 
@@ -23,11 +27,14 @@ use dodoglass_ids::{
 };
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
+use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
 use crate::catalogue::{AdminRestart, Catalogue, JobView, Manifests, RestartDue};
 use crate::ports::broker::{BrokerMessage, BrokerMessages, Source, TranscodeTasks};
+use crate::ports::clock::Clock;
 use crate::queue::{Priority, Queue};
+use workers::{Registration, Workers};
 
 /// Tracks jobs and restarts them; shared by the listener and the admin API.
 #[derive(Clone)]
@@ -39,6 +46,10 @@ pub struct Jobs {
     tasks: Arc<dyn TranscodeTasks>,
     /// The `final` bucket's name, the first part of stored manifest keys.
     final_bucket: String,
+    clock: Arc<dyn Clock>,
+    /// Who is registered. Locked while a message is handled, a check runs or
+    /// an admin restarts a job, so that no job is restarted twice at once.
+    workers: Arc<Mutex<Workers>>,
 }
 
 /// What an admin's restart did.
@@ -62,6 +73,7 @@ impl Jobs {
         ingest: Arc<dyn ObjectStore>,
         tasks: Arc<dyn TranscodeTasks>,
         final_bucket: &str,
+        clock: Arc<dyn Clock>,
     ) -> Self {
         Jobs {
             catalogue,
@@ -69,17 +81,37 @@ impl Jobs {
             ingest,
             tasks,
             final_bucket: final_bucket.into(),
+            clock,
+            workers: Arc::default(),
         }
     }
 
     async fn handle(&self, message: BrokerMessage) {
+        let mut workers = self.workers.lock().await;
         let handled = match &message.source {
             Source::Ingest => self.uploads(&message.payload).await,
             Source::Jobs => self.job_event(&message.payload).await,
-            Source::Worker(worker) if message.payload.is_empty() => self.worker_gone(worker).await,
-            // A registration: nothing to do.
-            Source::Worker(_) => Ok(()),
+            Source::Worker(worker) if message.payload.is_empty() => {
+                workers.gone(worker);
+                self.worker_gone(worker).await
+            }
+            Source::Worker(worker) => {
+                workers.registered(worker, Registration::read(&message.payload));
+                Ok(())
+            }
+            Source::Connected => {
+                workers.connected(self.clock.now_ms());
+                Ok(())
+            }
+            Source::Disconnected => {
+                workers.disconnected();
+                Ok(())
+            }
         };
+        match self.catalogue.held_slots().await {
+            Ok(held) => workers.note_room(&held, self.clock.now_ms()),
+            Err(e) => error!(error = format!("{e:#}"), "could not read the jobs"),
+        }
         match handled {
             Ok(()) => message.ack(),
             // Not acknowledged: the broker delivers it again after a reconnect.
@@ -130,7 +162,7 @@ impl Jobs {
             worker,
             input,
             event,
-            ..
+            time_ms,
         } = message;
         if task_id_from_key(&input.key) != id {
             warn!(job = %id, key = %input.key, "job event whose task id does not fit its key: ignored");
@@ -139,7 +171,8 @@ impl Jobs {
         match event {
             JobEvent::Accepted => {
                 info!(job = %id, %worker, "running");
-                self.catalogue.job_accepted(&id, input, &worker).await
+                let at = i64::try_from(time_ms).unwrap_or(i64::MAX);
+                self.catalogue.job_accepted(&id, input, &worker, at).await
             }
             JobEvent::Completed { manifests } => {
                 let key = input.key.clone();
@@ -197,12 +230,13 @@ impl Jobs {
         }
         self.tasks.publish(&due.input).await?;
         self.catalogue.job_restarted(due).await?;
-        info!(job = %due.id, "restarted");
+        info!(job = %due.id, "published on the transcode topic");
         Ok(())
     }
 
     /// `POST /admin/jobs/<id>/restart`.
     pub async fn admin_restart(&self, id: &str) -> Result<Restarted> {
+        let _no_check_now = self.workers.lock().await;
         let due = match self.catalogue.admin_restart(id).await? {
             AdminRestart::Due(due) => due,
             AdminRestart::NotFound => return Ok(Restarted::NotFound),

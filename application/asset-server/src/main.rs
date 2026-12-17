@@ -111,6 +111,12 @@ struct Cli {
           value_parser = clap::value_parser!(u64).range(1..))]
     reconcile_interval: u64,
 
+    /// Time between two checks that the open Transcode jobs are still backed by a transcoder
+    /// or a message, e.g. 1m, 30s
+    #[arg(long, env = "ASSETS_JOB_CHECK_INTERVAL", default_value = "1m",
+          value_parser = positive_duration)]
+    job_check_interval: Duration,
+
     /// TMDB API key (v3) or read access token (v4). Without one, Movies and Shows are
     /// not looked up and keep the name and year from their folder
     #[arg(long, env = "ASSETS_TMDB_API_KEY", hide_env_values = true)]
@@ -231,6 +237,7 @@ async fn run(cli: Cli) -> Result<()> {
     .await?;
     info!(database = %cli.database, "catalogue open, startup reconcile done");
     app.spawn_job_listener(messages);
+    app.spawn_periodic_job_check(cli.job_check_interval);
     app.spawn_periodic_reconcile(Duration::from_secs(cli.reconcile_interval));
     if cli.tmdb_api_key.is_some() {
         app.spawn_tmdb_worker();
@@ -409,6 +416,14 @@ mod tests {
         );
         let cli = parse_with_env(&REQUIRED, &[]).unwrap();
         assert_eq!(cli.mqtt_session_expiry, Duration::from_secs(86_400));
+    }
+
+    #[test]
+    fn the_job_check_runs_every_minute_by_default() {
+        assert_eq!(
+            env_and_default("job_check_interval"),
+            ("ASSETS_JOB_CHECK_INTERVAL".into(), "1m".into())
+        );
     }
 
     #[test]

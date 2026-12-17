@@ -146,6 +146,7 @@ that delivers them to a player, the user accounts and the frontends are
 | When | What |
 |---|---|
 | every 5 minutes, and at startup | check that the manifests of every Media file still exist. One gone: **Missing**, and not listed until it is back |
+| every minute | check that every open job is still backed: a Running one by a registered transcoder, a Queued one by a message on its way ([job check](asset-server.md#transcode-jobs)) |
 | every hour | queue Ratings older than 7 days for a refresh |
 | only when an admin asks | fetch any other metadata again |
 
@@ -157,6 +158,8 @@ that delivers them to a player, the user accounts and the frontends are
 | ffmpeg hangs | the transcoder: no progress for 5 minutes | `failed`, the job is restarted |
 | The transcoder crashes | the broker: connection gone, it sends the last will | the job is restarted |
 | Its machine or network vanishes | the broker: no sign of life for about 45 seconds | the same |
+| The broker goes down together with the transcoder | the asset server's check: the transcoder isn't registered for 2 minutes | the same |
+| No transcoder runs, or one dies before `accepted` | the asset server's check: Queued for a minute although no transcoder is full | the upload is published again, once one runs; no failed attempt |
 | The broker can't confirm a message | the transcoder, after three tries | the upload is handed back, the original kept |
 | The asset server is down | nobody has to | transcoding goes on; the broker keeps its messages for a day |
 | TMDB is down | the asset server | lookups are retried; videos play without metadata |
@@ -165,13 +168,6 @@ that delivers them to a player, the user accounts and the frontends are
 on `dodoglass/transcode`; any transcoder takes it and starts from the beginning. After **three failed
 attempts** the job is **Failed** and waits for an admin. If the original is gone, it is **Closed**.
 Uploading again, even the same file, always starts over with three new attempts.
-
-**Not covered yet:**
-
-- An upload made while no transcoder runs stays Queued. Restart the job by hand
-  ([#27](https://github.com/Domeimeie/DodoGlass/issues/27)).
-- If the broker and the transcoder go down together, the job stays Running
-  ([#27](https://github.com/Domeimeie/DodoGlass/issues/27)).
 
 ## The states at a glance
 

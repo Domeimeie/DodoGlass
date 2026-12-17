@@ -51,7 +51,7 @@ use crate::ports::clock::Clock;
 pub use admin::{Change, Entry};
 pub use corrections::{Edited, MovieLookup, PartRefresh, ShowLookup};
 pub use hidden::{HiddenEntries, HiddenEpisode, HiddenSeason, HiddenTitle};
-pub use jobs::{AdminRestart, JobState, JobView, MAX_ATTEMPTS, RestartDue};
+pub use jobs::{AdminRestart, Cause, Held, JobState, JobView, MAX_ATTEMPTS, RestartDue};
 pub use lookups::{EntryId, PendingLookup};
 pub use media_files::{Manifests, MediaFileState, MediaFileStatus, TrackedMediaFile};
 pub use metadata::{

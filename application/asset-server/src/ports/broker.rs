@@ -27,6 +27,11 @@ pub enum Source {
     Jobs,
     /// `dodoglass/workers/<worker>`: a registration, or (empty) the worker is gone.
     Worker(String),
+    /// Not a message: connected to the broker, at the start or again. The
+    /// registrations it has follow; earlier ones no longer count.
+    Connected,
+    /// Not a message: the connection to the broker is lost.
+    Disconnected,
 }
 
 /// One message from the broker.
@@ -43,6 +48,11 @@ impl BrokerMessage {
             payload,
             ack: Box::new(ack),
         }
+    }
+
+    /// News about the connection, in order with the messages.
+    pub fn connection(source: Source) -> Self {
+        BrokerMessage::new(source, Vec::new(), || {})
     }
 
     /// Tells the broker the message is handled and need not come again.

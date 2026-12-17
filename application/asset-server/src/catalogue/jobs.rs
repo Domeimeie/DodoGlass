@@ -8,6 +8,7 @@
 //! | `completed` | Done (the caller places the Media file) |
 //! | `failed`, or the worker is gone | restarted while attempts are left, else Failed |
 //! | restart | Queued, next attempt; Closed if the upload is gone |
+//! | published again, its message was lost | still Queued, same attempt |
 //!
 //! Every event may arrive twice: each one only changes a job that is in the
 //! state it expects, so the second time changes nothing.
@@ -70,7 +71,7 @@ pub struct JobView {
     /// The upload key, byte for byte.
     pub key: String,
     pub state: JobState,
-    /// The transcoder it is Running (or last ran) on.
+    /// The transcoder it is Running (or last ran) on; `null` while Queued.
     pub worker: Option<String>,
     /// Which attempt of the current round (1 to 3).
     pub attempt: i32,
@@ -86,8 +87,32 @@ pub struct JobView {
 pub struct RestartDue {
     pub id: String,
     pub input: ObjectVersion,
-    /// Why the attempt ended; `None` for an admin's restart.
-    pub error: Option<String>,
+    pub cause: Cause,
+}
+
+/// Why a job is restarted.
+#[derive(Debug, Clone)]
+pub enum Cause {
+    /// Its transcoder reported this failure.
+    Failed(String),
+    /// Its transcoder is gone (as far as anyone can tell).
+    Gone(String),
+    /// An admin asked: a new round.
+    Admin,
+    /// It is Queued, but its message was lost: the same attempt.
+    Lost,
+}
+
+/// A job that takes a slot of a transcoder: Running on it, or Queued again
+/// while the transcoder may still be busy with the attempt before.
+#[derive(Debug, Clone)]
+pub struct Held {
+    pub id: String,
+    pub state: JobState,
+    pub worker: String,
+    /// By the transcoder's clock.
+    pub accepted_ms: Option<i64>,
+    pub updated_ms: i64,
 }
 
 /// What an admin's restart found.
@@ -106,6 +131,8 @@ struct Row {
     source_key: String,
     etag: Option<String>,
     state: String,
+    /// While Queued: the transcoder that may still be busy with the attempt
+    /// before (a new upload arrived, or its connection broke).
     worker: Option<String>,
     attempt: i32,
     restarts: i32,
@@ -113,6 +140,7 @@ struct Row {
     created_ms: i64,
     updated_ms: i64,
     uploaded_ms: Option<i64>,
+    accepted_ms: Option<i64>,
 }
 
 impl Row {
@@ -144,11 +172,12 @@ impl Row {
     }
 
     fn view(self) -> JobView {
+        let state = self.state();
         JobView {
-            state: self.state(),
+            state,
             id: self.id,
             key: self.source_key,
-            worker: self.worker,
+            worker: self.worker.filter(|_| state != JobState::Queued),
             attempt: self.attempt,
             restarts: self.restarts,
             last_error: self.last_error,
@@ -167,14 +196,15 @@ fn find(conn: &mut SqliteConnection, id: &str) -> Result<Option<Row>> {
 }
 
 /// A new job for `input` in `state`, or the job `id` made a new round for it.
-/// `uploaded_ms` is `None` if its upload event has not been seen.
+/// `uploaded_ms` is `None` if its upload event has not been seen; `worker` is
+/// the transcoder and when it accepted.
 fn open(
     conn: &mut SqliteConnection,
     id: &str,
     input: &ObjectVersion,
     uploaded_ms: Option<i64>,
     state: JobState,
-    worker: Option<&str>,
+    worker: Option<(&str, Option<i64>)>,
     now: i64,
 ) -> Result<()> {
     diesel::insert_into(transcode_job::table)
@@ -184,7 +214,8 @@ fn open(
             transcode_job::source_key.eq(&input.key),
             transcode_job::etag.eq(&input.etag),
             transcode_job::state.eq(state.as_str()),
-            transcode_job::worker.eq(worker),
+            transcode_job::worker.eq(worker.map(|(name, _)| name)),
+            transcode_job::accepted_ms.eq(worker.and_then(|(_, at)| at)),
             transcode_job::attempt.eq(1),
             transcode_job::restarts.eq(0),
             transcode_job::last_error.eq(None::<String>),
@@ -199,7 +230,8 @@ fn open(
             transcode_job::source_key.eq(&input.key),
             transcode_job::etag.eq(&input.etag),
             transcode_job::state.eq(state.as_str()),
-            transcode_job::worker.eq(worker),
+            transcode_job::worker.eq(worker.map(|(name, _)| name)),
+            transcode_job::accepted_ms.eq(worker.and_then(|(_, at)| at)),
             transcode_job::attempt.eq(1),
             transcode_job::restarts.eq(0),
             transcode_job::last_error.eq(None::<String>),
@@ -215,16 +247,20 @@ fn open(
 fn attempt_ended(
     conn: &mut SqliteConnection,
     row: &Row,
-    error: String,
+    cause: Cause,
     now: i64,
 ) -> Result<Option<RestartDue>> {
     if row.attempt < MAX_ATTEMPTS {
         return Ok(Some(RestartDue {
             id: row.id.clone(),
             input: row.input(),
-            error: Some(error),
+            cause,
         }));
     }
+    let error = match cause {
+        Cause::Failed(error) | Cause::Gone(error) => Some(error),
+        Cause::Admin | Cause::Lost => None,
+    };
     diesel::update(transcode_job::table.find(&row.id))
         .set((
             transcode_job::state.eq(JobState::Failed.as_str()),
@@ -233,6 +269,24 @@ fn attempt_ended(
         ))
         .execute(conn)?;
     Ok(None)
+}
+
+/// The attempt of `row` on `worker` ended, but the job has moved on (Queued
+/// again): that transcoder is no longer busy with it.
+fn release(conn: &mut SqliteConnection, row: &Row, worker: &str) -> Result<()> {
+    if row.state() == JobState::Queued && row.worker.as_deref() == Some(worker) {
+        diesel::update(transcode_job::table.find(&row.id))
+            .set((
+                transcode_job::worker.eq(None::<String>),
+                transcode_job::accepted_ms.eq(None::<i64>),
+            ))
+            .execute(conn)?;
+    }
+    Ok(())
+}
+
+fn gone(worker: &str) -> Cause {
+    Cause::Gone(format!("transcoder {worker} is gone"))
 }
 
 impl Catalogue {
@@ -253,9 +307,15 @@ impl Catalogue {
                                     .execute(conn)?;
                             }
                         }
-                        _ => {
+                        known => {
+                            let busy = known.as_ref().and_then(|row| match row.state() {
+                                JobState::Running | JobState::Queued => {
+                                    Some((row.worker.as_deref()?, row.accepted_ms))
+                                }
+                                _ => None,
+                            });
                             let state = JobState::Queued;
-                            open(conn, &id, &input, uploaded_ms, state, None, now)?;
+                            open(conn, &id, &input, uploaded_ms, state, busy, now)?;
                         }
                     }
                     Ok(())
@@ -264,35 +324,53 @@ impl Catalogue {
             .await
     }
 
-    /// `worker` took job `id` for `input`: Running on it.
-    pub async fn job_accepted(&self, id: &str, input: ObjectVersion, worker: &str) -> Result<()> {
+    /// `worker` took job `id` for `input` at `accepted_ms` (its own clock):
+    /// Running on it.
+    pub async fn job_accepted(
+        &self,
+        id: &str,
+        input: ObjectVersion,
+        worker: &str,
+        accepted_ms: i64,
+    ) -> Result<()> {
         let (id, worker) = (id.to_string(), worker.to_string());
         let now = self.clock.now_ms();
         self.db
             .run(move |conn| {
                 conn.transaction(|conn| {
+                    let on = Some((worker.as_str(), Some(accepted_ms)));
                     let Some(row) = find(conn, &id)? else {
                         let state = JobState::Running;
-                        return open(conn, &id, &input, None, state, Some(&worker), now);
+                        return open(conn, &id, &input, None, state, on, now);
                     };
                     let same_version = row.etag == input.etag;
                     let state = row.state();
+                    if same_version && state == JobState::Done {
+                        return Ok(());
+                    }
                     if same_version
-                        && (state == JobState::Done
-                            || (state == JobState::Running
-                                && row.worker.as_deref() == Some(&worker)))
+                        && state == JobState::Running
+                        && row.worker.as_deref() == Some(&worker)
                     {
+                        // Taken again by a new process under the same name,
+                        // or (the same time) the same message again.
+                        if row.accepted_ms < Some(accepted_ms) {
+                            diesel::update(transcode_job::table.find(&id))
+                                .set(transcode_job::accepted_ms.eq(accepted_ms))
+                                .execute(conn)?;
+                        }
                         return Ok(());
                     }
                     if !same_version {
                         // A version the job had not heard of: a new round.
                         let state = JobState::Running;
-                        return open(conn, &id, &input, None, state, Some(&worker), now);
+                        return open(conn, &id, &input, None, state, on, now);
                     }
                     diesel::update(transcode_job::table.find(&id))
                         .set((
                             transcode_job::state.eq(JobState::Running.as_str()),
                             transcode_job::worker.eq(&worker),
+                            transcode_job::accepted_ms.eq(accepted_ms),
                             transcode_job::updated_ms.eq(now),
                         ))
                         .execute(conn)?;
@@ -317,12 +395,15 @@ impl Catalogue {
             .run(move |conn| {
                 conn.transaction(|conn| {
                     match find(conn, &id)? {
-                        Some(row) if row.etag != input.etag => return Ok(false),
+                        Some(row) if row.etag != input.etag => {
+                            release(conn, &row, &worker)?;
+                            return Ok(false);
+                        }
                         Some(row) if row.state() == JobState::Done => return Ok(false),
                         Some(_) => {}
                         None => {
                             let state = JobState::Done;
-                            open(conn, &id, &input, None, state, Some(&worker), now)?;
+                            open(conn, &id, &input, None, state, Some((&worker, None)), now)?;
                         }
                     }
                     diesel::update(transcode_job::table.find(&id))
@@ -358,9 +439,10 @@ impl Catalogue {
                             && row.etag == input.etag
                             && row.worker.as_deref() == Some(&worker) =>
                     {
-                        attempt_ended(conn, &row, error, now)
+                        attempt_ended(conn, &row, Cause::Failed(error), now)
                     }
-                    _ => Ok(None),
+                    Some(row) => release(conn, &row, &worker).map(|()| None),
+                    None => Ok(None),
                 })
             })
             .await
@@ -382,11 +464,78 @@ impl Catalogue {
                         .load(conn)?;
                     let mut due = Vec::new();
                     for row in rows {
-                        let error = format!("transcoder {worker} is gone");
-                        due.extend(attempt_ended(conn, &row, error, now)?);
+                        due.extend(attempt_ended(conn, &row, gone(&worker), now)?);
                     }
                     Ok(due)
                 })
+            })
+            .await
+    }
+
+    /// The transcoder Running job `id` is gone without a last will: as
+    /// [`worker_gone`](Self::worker_gone), for this job only.
+    pub async fn job_abandoned(&self, id: &str) -> Result<Option<RestartDue>> {
+        let id = id.to_string();
+        let now = self.clock.now_ms();
+        self.db
+            .run(move |conn| {
+                conn.transaction(|conn| match find(conn, &id)? {
+                    Some(row) if row.state() == JobState::Running => {
+                        let cause = gone(row.worker.as_deref().unwrap_or("(unknown)"));
+                        attempt_ended(conn, &row, cause, now)
+                    }
+                    _ => Ok(None),
+                })
+            })
+            .await
+    }
+
+    /// The jobs that take a slot of a transcoder.
+    pub async fn held_slots(&self) -> Result<Vec<Held>> {
+        self.db
+            .run(move |conn| {
+                let open = [JobState::Running, JobState::Queued].map(JobState::as_str);
+                let rows: Vec<Row> = transcode_job::table
+                    .filter(transcode_job::state.eq_any(open))
+                    .filter(transcode_job::worker.is_not_null())
+                    .order(transcode_job::id.asc())
+                    .select(Row::as_select())
+                    .load(conn)?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|row| {
+                        Some(Held {
+                            state: row.state(),
+                            worker: row.worker?,
+                            id: row.id,
+                            accepted_ms: row.accepted_ms,
+                            updated_ms: row.updated_ms,
+                        })
+                    })
+                    .collect())
+            })
+            .await
+    }
+
+    /// The jobs last published at `before_ms` or earlier and still Queued,
+    /// the oldest first.
+    pub async fn queued_since(&self, before_ms: i64) -> Result<Vec<RestartDue>> {
+        self.db
+            .run(move |conn| {
+                let rows: Vec<Row> = transcode_job::table
+                    .filter(transcode_job::state.eq(JobState::Queued.as_str()))
+                    .filter(transcode_job::updated_ms.le(before_ms))
+                    .order((transcode_job::updated_ms.asc(), transcode_job::id.asc()))
+                    .select(Row::as_select())
+                    .load(conn)?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| RestartDue {
+                        input: row.input(),
+                        id: row.id,
+                        cause: Cause::Lost,
+                    })
+                    .collect())
             })
             .await
     }
@@ -405,7 +554,7 @@ impl Catalogue {
                     _ => AdminRestart::Due(RestartDue {
                         input: row.input(),
                         id: row.id,
-                        error: None,
+                        cause: Cause::Admin,
                     }),
                 })
             })
@@ -413,9 +562,9 @@ impl Catalogue {
     }
 
     /// Restart `due` was published: Queued again, on its next attempt (or
-    /// the first of a new round, for an admin's).
+    /// the first of a new round, for an admin's; a lost one on the same).
     pub async fn job_restarted(&self, due: &RestartDue) -> Result<()> {
-        let (id, error) = (due.id.clone(), due.error.clone());
+        let (id, cause) = (due.id.clone(), due.cause.clone());
         let now = self.clock.now_ms();
         self.db
             .run(move |conn| {
@@ -423,16 +572,27 @@ impl Catalogue {
                     let Some(row) = find(conn, &id)? else {
                         return Ok(());
                     };
-                    let (attempt, last_error) = match error {
-                        Some(error) => (row.attempt + 1, Some(error)),
-                        None => (1, row.last_error),
+                    // A transcoder that seems gone may only have lost its
+                    // connection: if it registers again, it is still busy.
+                    let busy = matches!(cause, Cause::Gone(_)) || row.state() == JobState::Queued;
+                    let (worker, accepted_ms) = match busy {
+                        true => (row.worker, row.accepted_ms),
+                        false => (None, None),
+                    };
+                    let (attempt, restarts, last_error) = match cause {
+                        Cause::Failed(error) | Cause::Gone(error) => {
+                            (row.attempt + 1, row.restarts + 1, Some(error))
+                        }
+                        Cause::Admin => (1, row.restarts + 1, row.last_error),
+                        Cause::Lost => (row.attempt, row.restarts, row.last_error),
                     };
                     diesel::update(transcode_job::table.find(&id))
                         .set((
                             transcode_job::state.eq(JobState::Queued.as_str()),
-                            transcode_job::worker.eq(None::<String>),
+                            transcode_job::worker.eq(worker),
+                            transcode_job::accepted_ms.eq(accepted_ms),
                             transcode_job::attempt.eq(attempt),
-                            transcode_job::restarts.eq(row.restarts + 1),
+                            transcode_job::restarts.eq(restarts),
                             transcode_job::last_error.eq(last_error),
                             transcode_job::updated_ms.eq(now),
                         ))

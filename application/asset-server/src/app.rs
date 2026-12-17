@@ -81,6 +81,7 @@ impl App {
             buckets.ingest,
             tasks,
             &config.final_bucket,
+            clock.clone(),
         );
         let limiter = Arc::new(Limiter::new(
             clock.clone(),
@@ -168,6 +169,26 @@ impl App {
     /// `messages` until it closes.
     pub fn spawn_job_listener(&self, messages: impl BrokerMessages) -> JoinHandle<()> {
         tokio::spawn(jobs::run(messages, self.jobs.clone()))
+    }
+
+    /// One check that the open Transcode jobs are still backed by something.
+    pub async fn check_jobs(&self) -> Result<()> {
+        self.jobs.check().await
+    }
+
+    /// Checks the open Transcode jobs every `interval`.
+    pub fn spawn_periodic_job_check(&self, interval: Duration) -> JoinHandle<()> {
+        let jobs = self.jobs.clone();
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(interval);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                if let Err(e) = jobs.check().await {
+                    error!(error = format!("{e:#}"), "job check failed");
+                }
+            }
+        })
     }
 
     /// Reconciles every `interval` (the first pass after one interval:

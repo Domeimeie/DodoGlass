@@ -5,13 +5,15 @@
 //! ```text
 //! $share/<group>/<ingest topic>       ← S3 events for uploads to `ingest`
 //! $share/<group>/<jobs topic>         ← accepted, completed, failed
-//! $share/<group>/<workers topic>/+    ← registrations; empty: the worker is gone
+//! <workers topic>/+                   ← registrations; empty: the worker is gone
 //! <transcode topic>                   → restarts {bucket, key, etag}
 //! ```
 //!
-//! Every subscription is in the asset server's own group, so that a second
-//! asset server would not handle each message twice. Messages are
-//! acknowledged by hand, once handled.
+//! Uploads and job events come through the asset server's own group, so that
+//! a second asset server would not handle each message twice. Registrations do
+//! not: a shared subscription gets no retained messages on subscribing, and
+//! they say who is registered after a (re)connect. (Only one asset server runs,
+//! ADR 0002.) Messages are acknowledged by hand, once handled.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,7 +71,7 @@ impl MqttBroker {
         let subscriptions = vec![
             shared(&settings.ingest_topic),
             shared(&settings.jobs_topic),
-            shared(&format!("{}/+", settings.workers_topic)),
+            format!("{}/+", settings.workers_topic),
         ];
         let connection = mqtt_client::connect(
             &settings.broker,
@@ -85,17 +87,26 @@ impl MqttBroker {
             client: connection.client.clone(),
             connection: Arc::new(AtomicU64::new(1)),
         };
-        let reconnected = {
-            let counter = acks.connection.clone();
-            move || {
-                counter.fetch_add(1, Ordering::Relaxed);
+        // In the same channel as the messages: what came before a reconnect
+        // is handled before it.
+        let _ = tx.send(BrokerMessage::connection(Source::Connected));
+        let connection_changed = {
+            let (counter, tx) = (acks.connection.clone(), tx.clone());
+            move |connected| {
+                let source = if connected {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    Source::Connected
+                } else {
+                    Source::Disconnected
+                };
+                let _ = tx.send(BrokerMessage::connection(source));
             }
         };
         let tasks = MqttTranscodeTasks {
             client: connection.client.clone(),
             topic: settings.transcode_topic.clone(),
         };
-        tokio::spawn(connection.run(reconnected, move |publish| {
+        tokio::spawn(connection.run(connection_changed, move |publish| {
             let topic = String::from_utf8_lossy(&publish.topic).into_owned();
             match source(&settings, &topic) {
                 Some(source) => tx.send(acks.message(source, publish)).is_ok(),

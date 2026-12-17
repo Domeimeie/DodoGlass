@@ -75,6 +75,8 @@ pub struct TestApp {
     worker: Mutex<Option<JoinHandle<()>>>,
     /// The latest upload of each key.
     uploads: Uploads,
+    /// When each registered worker's process started.
+    started: Mutex<HashMap<String, i64>>,
 }
 
 type Uploads = Arc<Mutex<HashMap<String, Upload>>>;
@@ -137,10 +139,12 @@ impl TestApp {
         .expect("the asset server starts");
         let (broker, source) = InMemoryBroker::new();
         let listener = app.spawn_job_listener(source);
+        broker.send(Source::Connected, Vec::new()).await;
         TestApp {
             broker,
             listener,
             worker: Mutex::new(None),
+            started: Mutex::default(),
             tasks,
             uploads,
             router: app.router(),
@@ -302,6 +306,54 @@ impl TestApp {
         self.send(Source::Worker(worker.into()), Vec::new()).await;
     }
 
+    /// `worker` registers with `slots` (or the broker delivers its retained
+    /// registration). It started now, unless it was registered before.
+    pub async fn register(&self, worker: &str, slots: usize) {
+        let now = self.clock.now_ms();
+        let started_ms = *self
+            .started
+            .lock()
+            .unwrap()
+            .entry(worker.into())
+            .or_insert(now);
+        let registration = json!({
+            "id": worker, "pid": 1, "slots": slots, "started_ms": started_ms, "version": "0.1.0",
+        });
+        self.send(
+            Source::Worker(worker.into()),
+            serde_json::to_vec(&registration).unwrap(),
+        )
+        .await;
+    }
+
+    /// `worker`'s process ends without a last will: registering again under
+    /// the same name, it is a new process.
+    pub fn kill_silently(&self, worker: &str) {
+        self.started.lock().unwrap().remove(worker);
+    }
+
+    /// The broker goes down and comes back, having forgotten every
+    /// registration. No last will is sent.
+    pub async fn restart_broker(&self) {
+        self.send(Source::Disconnected, Vec::new()).await;
+        self.send(Source::Connected, Vec::new()).await;
+    }
+
+    /// One check that the open jobs are still backed by something, as the
+    /// periodic one in production.
+    pub async fn check_jobs(&self) {
+        self.app.check_jobs().await.expect("job check");
+    }
+
+    /// Lets `by` pass with a check every minute.
+    pub async fn check_jobs_for(&self, by: Duration) {
+        let minute = Duration::from_secs(60);
+        for _ in 0..by.as_secs() / 60 {
+            self.advance(minute);
+            self.check_jobs().await;
+        }
+    }
+
     /// A job event for the latest upload of `key`, with `event`'s fields.
     pub fn job_event(&self, key: &str, worker: &str, event: Value) -> Value {
         let etag = self.latest_upload(key).etag;
@@ -309,7 +361,7 @@ impl TestApp {
             "task": dodoglass_ids::task_id_from_key(key),
             "worker": worker,
             "input": {"bucket": "ingest", "key": key, "etag": etag},
-            "time_ms": 1_793_128_170_038u64,
+            "time_ms": self.clock.now_ms(),
         });
         message
             .as_object_mut()

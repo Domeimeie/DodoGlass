@@ -62,10 +62,11 @@ sequenceDiagram
   one transcoder takes each upload, and transcoding does not need the asset server.
 - **Steps 3 and 5:** the transcoder waits for the broker's confirmation of each job event
   ([Transcoder](transcoder.md#jobs-and-restarts)).
-- **One MQTT connection** for uploads, job events and worker registrations (`dodoglass/workers/+`),
-  with a persistent session (`--mqtt-session-expiry`, default 1 day): the broker keeps the messages
-  while the asset server is down. Each message is acknowledged once handled; one that could not be
-  handled comes again. Every message may arrive twice and changes nothing the second time.
+- **One MQTT connection** for uploads, job events and worker registrations (`dodoglass/workers/+`, not
+  shared: only then the broker sends the retained registrations on every connect). Its session is
+  persistent (`--mqtt-session-expiry`, default 1 day): the broker keeps the messages while the asset
+  server is down. Each message is acknowledged once handled; one that could not be handled comes
+  again. Every message may arrive twice and changes nothing the second time.
 
 **When a transcoder dies:** its registration on `dodoglass/workers/<worker>` is cleared by its last
 will, and its Running jobs are restarted. A `failed` from the transcoder (ffmpeg hung, an upload
@@ -91,6 +92,7 @@ stateDiagram-v2
     Running --> Done: completed
     Running --> Queued: failed / gone,<br/>attempts left
     Running --> Failed: third attempt
+    Queued --> Queued: message lost
     Queued --> Closed: upload gone
     Failed --> Queued: admin restart
 ```
@@ -100,8 +102,21 @@ stateDiagram-v2
 | Attempts | 3 per round; a restart is the next attempt. After the third ends without `completed`, the job is **Failed** with its last error |
 | Restart | checks that the upload is still in `ingest` with the job's eTag, then publishes `{bucket, key, etag}` on `dodoglass/transcode`; otherwise the job is **Closed**, with the reason |
 | Admin restart | `POST /admin/jobs/{id}/restart`: a new round, for a Failed, Closed or Queued job |
+| Job check | every `--job-check-interval` (default 1 min), for what no message reports: see below |
 | New upload | starts a new round (Queued, attempt 1), also when it is the same file again |
 | Duplicates | an upload event counts once: the same or an older `eventTime` than the job's changes nothing (the eTag can't tell, the same file has the same one). A job event changes a job only in the state it expects: `failed` and a last will only end an attempt Running on that worker; `completed` for an older version places nothing |
+
+**The job check** finds two kinds of stuck jobs:
+
+| Job | Stuck when | Then |
+|---|---|---|
+| Running | its transcoder hasn't been registered for 2 minutes (a reconnect takes about one at most), or a newer process registered under its name | the attempt ended, as with a last will |
+| Queued | for 1 minute, while at least one transcoder was registered and none was full | published again; no attempt counted |
+
+- **Full** means as many jobs as the registration has slots. The broker may queue a job for a full
+  transcoder while another is idle, so while one is full, a Queued job may just be waiting.
+- **No transcoder registered:** nothing is published; the jobs go out a minute or two after one
+  registers. **Broker away:** nothing is decided until it is back.
 
 Uploads whose job is not Done are not in the read API; admins see them in `GET /admin/jobs`.
 
@@ -279,7 +294,7 @@ erDiagram
 | `movie_metadata`, `show_metadata` | match state, retry backoff, TMDB fields, `locked_fields`, Rating (`rating`, `votes`, `rating_updated_ms`). No row: not looked up yet |
 | `season_metadata`, `episode_metadata` | the same for Seasons and Episodes (`matched`, `not_found`, `retrying`); Episodes also a Rating |
 | `movie_candidate`, `show_candidate` | the top 5 results of a Needs review |
-| `transcode_job` | one per upload: key, eTag, upload time, state, worker, attempt, last error |
+| `transcode_job` | one per upload: key, eTag, upload time, state, worker and when it accepted, attempt, last error |
 
 - The Default media file is a flag on the Media file, kept to one per owner by a partial unique
   index, so Movies and Episodes share one rule; so are Labels.

@@ -193,5 +193,6 @@ diesel::table! {
         created_ms -> BigInt,
         updated_ms -> BigInt,
         uploaded_ms -> Nullable<BigInt>,
+        accepted_ms -> Nullable<BigInt>,
     }
 }
