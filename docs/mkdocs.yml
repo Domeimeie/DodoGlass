@@ -10,6 +10,16 @@ nav:
   - Infrastructure: infrastructure.md
   - Efficiency: efficiency.md
   - Setup: setup.md
+  - Decisions:
+      - Overview: adr/README.md
+      - 0001 Output marker (superseded): adr/0001-transcoder-output-is-the-source-of-truth.md
+      - 0002 SQLite first: adr/0002-diesel-on-sqlite-first.md
+      - 0003 Upload path: adr/0003-upload-path-places-media-in-the-catalogue.md
+      - 0004 Task ids: adr/0004-task-ids-carry-a-hash-of-the-key.md
+      - 0005 Ratings: adr/0005-ratings-are-refreshed-periodically.md
+      - 0006 Markers in final (superseded): adr/0006-catalogue-learns-of-media-files-from-final.md
+      - 0007 TMDB queue: adr/0007-one-prioritised-queue-for-tmdb-requests.md
+      - 0008 Transcode jobs: adr/0008-asset-server-tracks-transcode-jobs.md
 
 theme:
   name: readthedocs

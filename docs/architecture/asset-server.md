@@ -5,7 +5,7 @@ descriptive information (name, year, imdbID, description, image, Rating) and whi
 belong to them. It plays both the *Library service* and the *Metadata service* of the
 [system architecture](architecture.md); they can be split later if enrichment needs its own scaling.
 
-Terms: `GLOSSARY.md`. Decisions: ADR 0002–0005, 0007, 0008 in `docs/adr/`.
+Terms: `GLOSSARY.md`. Decisions: ADR 0002–0005, 0007, 0008 ([overview](adr/README.md)).
 
 | | |
 |---|---|

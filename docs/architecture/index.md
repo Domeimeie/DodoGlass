@@ -23,5 +23,5 @@ of Movies and Shows with metadata from TMDB.
 | <http://127.0.0.1:8001/> | this documentation |
 | <http://localhost:9001> | the RustFS web console (`rustfsadmin` / `rustfsadmin`) |
 
-Decisions are recorded as ADRs in `docs/adr/`, the project's vocabulary in `GLOSSARY.md` (both in
-the repository, not on this site).
+Why things are the way they are: [Decisions](adr/README.md). The project's vocabulary is in
+`GLOSSARY.md` (in the repository, not on this site).
