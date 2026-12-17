@@ -21,6 +21,7 @@ nav:
       - 0006 Markers in final (superseded): adr/0006-catalogue-learns-of-media-files-from-final.md
       - 0007 TMDB queue: adr/0007-one-prioritised-queue-for-tmdb-requests.md
       - 0008 Transcode jobs: adr/0008-asset-server-tracks-transcode-jobs.md
+      - 0010 Gateway: adr/0010-traefik-gateway-videos-straight-from-storage.md
 
 theme:
   name: readthedocs

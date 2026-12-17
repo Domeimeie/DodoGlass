@@ -11,6 +11,7 @@ happens and where to see it; the linked pages have the details and the reasons.
 | **Mosquitto**, the broker | passes messages between the others; stores no videos and decides nothing |
 | **Transcoder**, one or more | turns an upload into streamable video; remembers nothing |
 | **Asset server**, exactly one | tracks the jobs, keeps the catalogue (SQLite), gets the metadata, serves the API |
+| **Gateway** (Traefik) | passes the frontends on to the read API and the finished videos |
 | **TMDB**, external | names, descriptions, images, Ratings |
 
 ```mermaid
@@ -20,7 +21,7 @@ flowchart TB
     C --> D["4 · Finish<br/>(transcoder)"]
     D --> E["5 · Place in the catalogue<br/>(asset server)"]
     E --> F["6 · Metadata<br/>(asset server, TMDB)"]
-    F --> G["7 · Serve<br/>(asset server)"]
+    F --> G["7 · Serve<br/>(asset server, gateway)"]
     G --> H["8 · Upkeep<br/>(asset server)"]
 ```
 
@@ -137,8 +138,11 @@ So until the result is safely announced, the original is still there and the wor
 
 Every endpoint can be tried at <http://127.0.0.1:8090/api-docs>.
 
-**The process ends here for now.** The asset server says where the manifests are; the Playback service
-that delivers them to a player, the user accounts and the frontends are
+26. The **gateway** is the frontends' one address: the read API under `/api/…`, and each manifest under
+    its path, `/final/…`. A player opens the manifest and fetches segment after segment, straight from
+    RustFS ([Gateway](infrastructure.md#gateway-infragateway)).
+
+*See it:* <http://localhost:8088/api/movies>. User accounts and the frontends are
 [planned](architecture.md).
 
 ## 8. Upkeep

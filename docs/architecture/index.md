@@ -12,7 +12,7 @@ of Movies and Shows with metadata from TMDB.
 | [Architecture](architecture.md) | How the parts fit together; what is built and what is planned |
 | [Asset server](asset-server.md) | The catalogue: upload layout, how a video gets in, metadata, API |
 | [Transcoder](transcoder.md) | From upload to HLS and DASH |
-| [Infrastructure](infrastructure.md) | RustFS, Mosquitto, buckets, topics and event rules |
+| [Infrastructure](infrastructure.md) | RustFS, Mosquitto, the gateway, buckets, topics and event rules |
 | [Efficiency](efficiency.md) | Why the transcoder never stores a video on its own disk |
 
 ## While `go-task dev` runs
@@ -21,6 +21,7 @@ of Movies and Shows with metadata from TMDB.
 |---|---|
 | <http://127.0.0.1:8090/> | the asset server's start page |
 | <http://127.0.0.1:8090/api-docs> | the asset server's API reference |
+| <http://localhost:8088/api/movies> | the gateway for the frontends: read API and videos |
 | <http://127.0.0.1:8001/> | this documentation |
 | <http://localhost:9001> | the RustFS web console (`rustfsadmin` / `rustfsadmin`) |
 

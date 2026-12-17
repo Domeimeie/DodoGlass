@@ -14,6 +14,7 @@ is not deleted but marked as superseded by the ADR that replaced it.
 | [0005](0005-ratings-are-refreshed-periodically.md) | Ratings are refreshed periodically, everything else once | Ratings change all the time, names and descriptions hardly ever |
 | [0007](0007-one-prioritised-queue-for-tmdb-requests.md) | One prioritised queue for all TMDB requests | new uploads go first, and TMDB's limits hold for everything together |
 | [0008](0008-asset-server-tracks-transcode-jobs.md) | The asset server tracks transcode jobs and restarts those of dead transcoders | a crash no longer goes unnoticed; the transcoder stays stateless |
+| [0010](0010-traefik-gateway-videos-straight-from-storage.md) | A Traefik gateway for the frontends; videos straight from storage | one address, only what viewers need; a login can be added by configuration |
 
 ## Superseded
 

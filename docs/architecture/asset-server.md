@@ -315,11 +315,12 @@ missing from it. The page needs no internet. `GET /` is a start page linking it 
 
 | Part | Who uses it | What it shows |
 |---|---|---|
-| Read API (`/movies`, `/shows/…`, `/images/…`) | the frontends, through the API backend | only entries that are not Hidden, and only Ready Media files: viewers see what plays |
+| Read API (`/movies`, `/shows/…`, `/images/…`) | the frontends, through the [gateway](infrastructure.md#gateway-infragateway) | only entries that are not Hidden, and only Ready Media files: viewers see what plays |
 | Admin API (`/admin/…`) | an admin, until the admin frontend exists | everything, Hidden and Missing included, plus Transcode jobs: what needs fixing |
 
 - Per Media file the read API gives the **manifest keys** (`final/<id>/hls/master.m3u8`,
-  `final/<id>/dash/manifest.mpd`), not streams: delivering them is the Playback service's job.
+  `final/<id>/dash/manifest.mpd`), not streams: they are paths on the gateway,
+  which gets the files straight from storage.
 - Media files are ordered by Label. A Hidden or unknown Show or Season answers 404.
 - The admin API has **no authentication**: it listens on localhost only, like the development setup
   of MQTT and RustFS. Real authentication comes with the User service.

@@ -1,7 +1,7 @@
 # Setup
 
-From a fresh **Fedora** machine (tested on 44) to a development environment: RustFS and Mosquitto
-in Docker, the transcoder and the asset server native. What the parts are:
+From a fresh **Fedora** machine (tested on 44) to a development environment: RustFS, Mosquitto
+and the gateway in Docker, the transcoder and the asset server native. What the parts are:
 [Infrastructure](infrastructure.md).
 
 ## Quick start (once set up)
@@ -62,8 +62,8 @@ cd DodoGlass
 go-task infra:up
 ```
 
-RustFS and Mosquitto start in the background, then the one-shot `init` container sets up buckets and
-event rules ([init.sh](infrastructure.md#setup-as-code-infrainitsh)). The first start downloads the
+RustFS, Mosquitto and the gateway start in the background, then the one-shot `init` container sets up buckets and
+event rules and makes `final` readable ([init.sh](infrastructure.md#setup-as-code-infrainitsh)). The first start downloads the
 images. The end of the output:
 
 ```
@@ -75,6 +75,7 @@ folder ingest/movies/: created
 folder ingest/shows/: created
 event rule on ingest: set (.mp4 .mov .mkv -> MQTT topic dodoglass/ingest)
 event rule on final: none
+policy on final: anyone may read
 init-1 exited with code 0
 ```
 
@@ -170,6 +171,26 @@ video is listed once its Transcode job is Done; until then it is in `/admin/jobs
 transcoder (`kill -9`) while it works to see its job restarted on another.
 `go-task asset-server:clean` deletes the database, for a fresh catalogue.
 
+## 8. Use the gateway
+
+The frontends use one address for everything, the [gateway](infrastructure.md#gateway-infragateway), and
+need the asset server running:
+
+| From | Address |
+|---|---|
+| this computer | <http://localhost:8088/api/movies> |
+| the home network | `http://<this computer's address>:8088` (`hostname -I` prints it) |
+| the Android emulator | `http://10.0.2.2:8088` |
+
+A manifest key from the read API is a path on it: `http://localhost:8088/final/…/hls/master.m3u8` plays
+in VLC. `go-task infra:check-gateway` checks what the gateway lets through and refuses.
+
+**Only this computer** (the emulator still works): put `GATEWAY_LISTEN=127.0.0.1:8088` into
+`infra/.env` (git-ignored) and run `go-task infra:up`.
+
+**Docker Engine** (the packages of step 1) instead of Docker Desktop: the asset server needs
+[another address](infrastructure.md#networking).
+
 ## Everyday use
 
 All from the repository root:
@@ -181,6 +202,7 @@ All from the repository root:
 | `go-task infra:up` | Start only the infrastructure; set up buckets, folders and the event rules |
 | `go-task infra:down` | Stop everything; bucket contents are kept |
 | `go-task infra:reset` | Stop and **delete all bucket contents**, then start fresh (asks first) |
+| `go-task infra:check-gateway` | Check what the gateway lets through and refuses (needs a Movie with a video) |
 | `go-task infra:watch` | Print every MQTT message |
 | `go-task infra:upload -- <file>` | Upload a video to `ingest` (top level: becomes Unassigned) |
 | `go-task infra:upload KEY="movies/<Name> (<Year>)/<label>.mkv" -- <file>` | Upload under a catalogue path |
@@ -189,7 +211,7 @@ All from the repository root:
 | `go-task asset-server:serve` | Run the asset server, API on `127.0.0.1:8090` |
 | `go-task asset-server:clean` | Delete the asset server's database (and build) |
 | `go-task docs:serve` | Serve these docs with live reload |
-| `go-task infra:logs` | Follow the logs of RustFS and Mosquitto |
+| `go-task infra:logs` | Follow the logs of RustFS, Mosquitto and the gateway |
 | `go-task infra:ps` | Show the containers |
 
 ## Troubleshooting
@@ -211,6 +233,10 @@ All from the repository root:
 | `Task "asset-server:serve" does not exist` | Run it from the repository root, or `go-task serve` inside `application/asset-server/` |
 | Asset server: `cannot listen on 127.0.0.1:8090` | Another asset server is already running, or another program uses the port: stop it, or `--http-addr 127.0.0.1:8091` |
 | `http://127.0.0.1:8090` does not answer | The asset server is not running: `go-task dev` (or `go-task asset-server:serve`) |
+| Gateway: 502 | The service behind it is down: the asset server for `/api/…`, RustFS for `/final/…`. With Docker Engine, see [Networking](infrastructure.md#networking) |
+| Gateway: `404 page not found` | Not on its [allowlist](infrastructure.md#gateway-infragateway). Other 404s come from the service behind it |
+| `port is already allocated` for 8088 | Another program uses it: `GATEWAY_LISTEN=8089` in `infra/.env`, then `go-task infra:up` |
+| Gateway not reachable from another device | `GATEWAY_LISTEN` is set to `127.0.0.1`, or the firewall blocks port 8088 |
 | A Movie or Show has no description or poster | No `ASSETS_TMDB_API_KEY` (see step 6), or it is in `/admin/needs-review`: name or year differ from TMDB's |
 | `rating` is `null` | No Match yet (as above), or nobody has voted on TMDB yet |
 | A video does not appear at all | Its job is not Done: `/admin/jobs`. Or its path did not fit: `/admin/unassigned-media-files` |
