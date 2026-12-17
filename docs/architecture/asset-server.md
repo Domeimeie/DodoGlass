@@ -76,9 +76,9 @@ sequenceDiagram
     participant B as Broker
     participant A as Asset server
     participant T as Other transcoder
-    B-)A: workers/w1 empty<br/>(last will)
+    B-)A: w1 is gone<br/>(its last will)
     Note over A: w1's Running jobs:<br/>upload still there?
-    A-)T: dodoglass/transcode
+    A-)T: restart (dodoglass/transcode)
     T-)A: accepted (dodoglass/jobs)
 ```
 
