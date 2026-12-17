@@ -23,6 +23,11 @@ admin API and the uploads behind it. **Traefik** runs as that gateway, next to R
 - **An API backend of our own** as the gateway: code for what a proxy does by configuration.
 - **nginx or Caddy:** would do as well; with Traefik a login is one middleware per route, and changed
   routes apply without a restart.
+- **Docker labels** on the containers instead of `routes/gateway.yml`, so that each service brings its
+  own route: not while the asset server runs natively, as it would still need the file and the rules
+  would be in two places. Labels also need access to the Docker socket, which is control over the
+  host; a proxy that only allows reading limits that. Worth switching once the services run as
+  containers: the rules stay the same.
 - **A Playback service** that delivers the videos: every byte would pass through one more program that
   adds nothing while there is no login. It stays planned for transcoding on demand.
 - **Presigned URLs** from the asset server: they expire and cover one file each, while a playlist
