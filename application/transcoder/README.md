@@ -80,6 +80,7 @@ Every option has an environment variable (`--help` shows them all):
 | `--s3-endpoint`, `--s3-access-key`, `--s3-secret-key` | `TRANSCODER_S3_*` (prefer it for the secret: arguments show in `ps`) | none: no S3 |
 | `--s3-region` | `TRANSCODER_S3_REGION` | `us-east-1` |
 | `--output-bucket` | `TRANSCODER_OUTPUT_BUCKET` | none: write to `--out` |
+| `--upload-buffer` | `TRANSCODER_UPLOAD_BUFFER` | `64` MiB of output in memory on its way to the bucket ([how](../../docs/architecture/efficiency.md#output-streaming-not-caching)) |
 | `--keep-input` | `TRANSCODER_KEEP_INPUT` | off: inputs are deleted after a confirmed `completed` |
 | `--worker-id` | `TRANSCODER_WORKER_ID` | `<hostname>-<pid>` |
 | `--log-format text\|json` | `TRANSCODER_LOG_FORMAT` | `text` |

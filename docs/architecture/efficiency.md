@@ -72,8 +72,11 @@ GETs with ranges (tested).
 ffmpeg PUTs each file to the transcoder's endpoint on `127.0.0.1`, which signs it into `final`
 (S3 requires signed requests; ffmpeg cannot sign).
 
-- **Bounded memory:** one segment (4 s of video, a few MB) at a time, however long the video.
-  Segments only pile up if the bucket is slower than ffmpeg.
+- **Bounded memory:** files on their way to the bucket take up at most `--upload-buffer` (default
+  64 MiB, all tasks together), plus up to 64 KB per file that waits. While it is full, the endpoint
+  does not read new files: their socket buffers are small (about 50 KB), so ffmpeg's writes block
+  and encoding waits for the bucket. It exceeds the limit only if nothing is being stored and the
+  unfinished files fill it, because waiting would then never end.
 - **No temporary files** to write, upload and delete.
 - **Available earlier:** segments are in the bucket seconds after ffmpeg made them.
 - **No half-written files:** an S3 object appears only once its upload is complete.

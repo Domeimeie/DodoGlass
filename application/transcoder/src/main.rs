@@ -155,6 +155,10 @@ struct Cli {
     #[arg(long, env = "TRANSCODER_OUTPUT_BUCKET", requires = "s3_endpoint")]
     output_bucket: Option<String>,
 
+    /// MiB of finished files kept in memory on their way to --output-bucket; ffmpeg waits while it is full
+    #[arg(long, env = "TRANSCODER_UPLOAD_BUFFER", default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..))]
+    upload_buffer: u32,
+
     /// Keep input videos in their bucket after they were transcoded.
     /// Default: delete them, only the version that was transcoded
     #[arg(long, env = "TRANSCODER_KEEP_INPUT")]
@@ -412,7 +416,7 @@ fn run_service(cli: Cli) -> Result<bool> {
             (Some(bucket), Some(storage)) => {
                 // Fail now rather than after the first transcode.
                 storage.check_bucket(bucket).await?;
-                let uploads = upload::UploadServer::start(storage.clone(), bucket.clone()).await?;
+                let uploads = upload::UploadServer::start(storage.clone(), bucket.clone(), cli.upload_buffer as usize * 1024 * 1024).await?;
                 tracing::info!(bucket = %bucket, endpoint = storage.endpoint(), "results go to bucket");
                 service::Output::Bucket(uploads)
             }

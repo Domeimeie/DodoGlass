@@ -294,6 +294,9 @@ instead of `--out`. Why this never touches the disk: [Efficiency](efficiency.md)
 - **One connection per file** (`-http_persistent 0`): ffmpeg never waits for a PUT's answer, so on
   a kept-alive connection it closes before its last files arrive. The endpoint (`half_close`)
   finishes storing a file after ffmpeg has hung up.
+- **Slow storage holds ffmpeg back** through a limited buffer
+  ([Efficiency](efficiency.md#output-streaming-not-caching)). Of a file ffmpeg rewrites
+  (`manifest.mpd`), versions outdated before their turn are skipped; the latest is stored last.
 - **Object keys are used unchanged**, spaces and brackets included: `storage.rs` uses
   `Path::parse`, because `Path::from` percent-encodes `[ ] { } # ~ …` a second time and RustFS
   answers 404.
