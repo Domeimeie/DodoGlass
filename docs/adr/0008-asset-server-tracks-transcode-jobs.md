@@ -13,12 +13,14 @@ transcoder stays completely stateless.
    does not depend on the asset server.
 2. **No message, no work:** before it starts, a transcoder publishes `accepted` (with its worker id)
    on `dodoglass/jobs` and waits for the broker's confirmation. Without it (after two retries), it
-   does not start, leaves the upload unacknowledged and, once its running tasks are finished, starts a
-   new session, so the broker hands the upload out again. The job becomes **Running** on that worker.
+   does not start and hands the upload back: it publishes it on `dodoglass/transcode` and, once that
+   is confirmed, acknowledges the upload. Merely leaving it unacknowledged would lose it: Mosquitto
+   drops a shared subscription's message with the session that held it. The job becomes **Running** on
+   that worker.
 3. **Finish:** with the output complete, the transcoder publishes `completed` (input key and eTag,
    manifests) on `dodoglass/jobs` and waits for the confirmation; only then does it delete the input
-   and acknowledge the upload. The job becomes **Done**, the Media file **Ready**, and the asset
-   server goes on as before (placement, TMDB queue).
+   and acknowledge the upload (without it, it hands the upload back). The job becomes **Done**, the
+   Media file **Ready**, and the asset server goes on as before (placement, TMDB queue).
 4. **Crash:** each transcoder registers with a last will. When a transcoder dies or loses its
    connection, the broker publishes the will, and the asset server restarts every job Running on that
    worker by publishing a task on `dodoglass/transcode`, which the transcoders also take. A job whose

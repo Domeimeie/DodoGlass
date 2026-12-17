@@ -41,6 +41,7 @@ pub struct MockPubSub {
 pub struct MockPublisher {
     status_file: PathBuf,
     jobs_file: PathBuf,
+    inbox: PathBuf,
 }
 
 impl MockPubSub {
@@ -138,16 +139,12 @@ impl PubSub for MockPubSub {
         MockPublisher {
             status_file: self.root.join(format!("{STATUS_CHANNEL}.jsonl")),
             jobs_file: self.root.join(format!("{JOBS_CHANNEL}.jsonl")),
+            inbox: self.inbox(),
         }
     }
 
     async fn unregister(&mut self) -> Result<()> {
         let _ = fs::remove_file(self.worker_file());
-        Ok(())
-    }
-
-    /// Nothing to do: the mock has no acknowledgements, a claimed task stays claimed.
-    async fn hand_back(&mut self) -> Result<()> {
         Ok(())
     }
 }
@@ -160,6 +157,17 @@ impl Publisher for MockPublisher {
     /// The file is written once the line is appended: that is the confirmation.
     async fn publish_job(&self, message: &JobMessage) -> Result<()> {
         append_line(&self.jobs_file, message)
+    }
+
+    /// Renamed into place, so no worker reads a half-written file.
+    async fn hand_back(&self, task: &Task) -> Result<()> {
+        let json = serde_json::json!({
+            "id": task.id, "input": task.input, "formats": task.formats,
+        });
+        let partial = self.inbox.join(format!("{}.partial", task.id));
+        fs::write(&partial, json.to_string())
+            .and_then(|()| fs::rename(&partial, self.inbox.join(format!("{}.json", task.id))))
+            .context("cannot write the task file")
     }
 }
 

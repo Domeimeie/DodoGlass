@@ -117,7 +117,7 @@ sequenceDiagram
 | Mock channel | MQTT topic | Direction |
 |---|---|---|
 | `transcode.tasks/` | `$share/transcoders/dodoglass/ingest` | uploads → worker |
-| `transcode.tasks/` | `$share/transcoders/dodoglass/transcode` | restarts `{bucket, key, etag}` from the asset server → worker |
+| `transcode.tasks/` | `$share/transcoders/dodoglass/transcode` | restarts `{bucket, key, etag}` from the asset server, uploads handed back by a worker → worker |
 | `transcode.jobs.jsonl` | `dodoglass/jobs` | job events → asset server, each confirmed |
 | `transcode.status.jsonl` | `dodoglass/status` | status → anyone, best-effort |
 | `workers/<id>.json` | `dodoglass/workers/<id>` (retained) | registration; removed on exit, over MQTT also by the last will |
@@ -158,8 +158,8 @@ A **task**, as the mock takes it (over MQTT it is made from the
 - **Confirmation:** job events use a second MQTT connection (`<worker>-jobs`) on which they are the
   only QoS 1 messages, one at a time, so the next PUBACK is theirs (rumqttc does not say which
   publish a PUBACK answers). No PUBACK within 10 s, or a lost connection, and that connection is
-  replaced before the next event. The schema (`JobMessage`) is in `dodoglass-ids`, shared with the
-  asset server.
+  replaced before the next event. Hand-backs use a third one (`<worker>-handback`). The schema
+  (`JobMessage`) is in `dodoglass-ids`, shared with the asset server.
 - **Hang watchdog:** if ffmpeg's position does not move for `--stall-timeout` seconds (default
   300), ffmpeg is killed and the task ends `failed`, like any other failure (unreadable input,
   failed upload).
@@ -260,11 +260,11 @@ flowchart LR
 - **Shared subscription** `$share/<group>/<topic>`: the broker gives each message to one member.
 - **Acknowledge when done** (`manual_acks`): when the last copy of a task's `Ack` is dropped, its
   message is acknowledged, exactly once; a message with several S3 records once all its tasks are
-  done. Invalid messages are acknowledged at once. A task whose job event was not confirmed
-  *disarms* its `Ack`: the broker hands the message out again once the session ends.
-- **Hand-back:** so as not to wait for a lost connection, the service then finishes its running
-  tasks, ends its session (a normal disconnect: no last will) and reconnects. Tasks still queued
-  from the old session are dropped; the broker hands them out again too.
+  done. Invalid messages are acknowledged at once.
+- **Hand-back:** the upload is published on `dodoglass/transcode`, for any worker, this one included,
+  and its own message acknowledged only once a subscriber got it; tried every 5 s until then, keeping
+  the slot. Ending the session instead would lose it: Mosquitto drops a shared subscription's
+  unacknowledged messages with the session.
 - **Reconnects** subscribe again and republish the registration. Packet ids restart with every
   connection, so a message from an earlier connection is never acknowledged on a new one.
 - **Status never blocks** (`try_publish`): with the broker away and rumqttc's queue (64) full, a
@@ -272,10 +272,12 @@ flowchart LR
 - **Registration** is retained, cleared on exit, and by the last will on a crash.
 - The first connection is awaited at startup (10 s), so a wrong broker address fails at once.
 
-**Tested with one worker** (reconnects compiled, not provoked). **Not yet tested:** two or more
-workers (Mosquitto picks group members in turn, so a message may wait for a busy worker while
-another is idle; start two `serve-s3` to see), and a worker crashing mid-task (`clean_start`: its
-session ends with the connection; the asset server restarts the job after the last will).
+**Tested with two workers**, one unable to get its job events confirmed. To repeat: give a throwaway
+Mosquitto `per_listener_settings true` and a second listener with an `acl_file` of `topic readwrite #`
+and `topic deny dodoglass/jobs`, and point one worker at it (`SIGHUP` reloads the ACL). Mosquitto
+picks group members in turn, so a message may wait for a busy worker while another is idle.
+**Not yet tested:** reconnects, and a worker crashing mid-task (`clean_start`: its session ends with
+the connection; the asset server restarts the job after the last will).
 
 ### Inputs and outputs in buckets
 

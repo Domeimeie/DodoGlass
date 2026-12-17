@@ -4,11 +4,10 @@
 //!
 //! No message, no work (ADR 0008): a task starts only once its `accepted`
 //! is confirmed by the broker, and its input is deleted (and its message
-//! acknowledged) only once `completed` is. Whatever is not confirmed leaves
-//! the message unacknowledged and the input in place, and the service hands
-//! it back: once its running tasks are finished, it starts a new PubSub
-//! session, so the broker hands the message out again. The transcoder keeps
-//! no state of its own: the asset server tracks the jobs and restarts them.
+//! acknowledged) only once `completed` is. Otherwise the input stays and the
+//! service hands the upload back: it publishes it again, for any worker, and
+//! only then acknowledges the message. The transcoder keeps no state of its
+//! own: the asset server tracks the jobs and restarts them.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -19,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use futures_util::future::BoxFuture;
-use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tracing::{Instrument, debug, error, info, info_span, warn};
 
@@ -43,6 +42,13 @@ const ACCEPTED_RETRIES: [Duration; 2] = if cfg!(test) {
     [Duration::from_millis(10); 2]
 } else {
     [Duration::from_secs(5), Duration::from_secs(20)]
+};
+
+/// How long to wait before each new try to hand an upload back.
+const HAND_BACK_RETRY: Duration = if cfg!(test) {
+    Duration::from_millis(10)
+} else {
+    Duration::from_secs(5)
 };
 
 pub struct Settings {
@@ -124,8 +130,6 @@ struct Context {
     /// One lock per task id (= output folder): a second task for the same
     /// video waits until the first is finished instead of overwriting it.
     running_ids: std::sync::Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-    /// A task left its message unacknowledged: start a new PubSub session.
-    hand_back: Notify,
 }
 
 impl Context {
@@ -171,7 +175,6 @@ where
         settings,
         cancel: AtomicBool::new(false),
         running_ids: Default::default(),
-        hand_back: Notify::new(),
     });
     let mut running = JoinSet::new();
     let mut shutdown = pin!(signal());
@@ -180,32 +183,12 @@ where
         // Only take a task when a slot is free, so tasks this worker can't
         // start yet stay available for other workers.
         let permit = tokio::select! {
-            biased;
-            _ = ctx.hand_back.notified() => None,
-            permit = slots.clone().acquire_owned() => Some(permit?),
+            permit = slots.clone().acquire_owned() => permit?,
             _ = &mut shutdown => break,
         };
-        let task = match permit {
-            None => None,
-            Some(permit) => tokio::select! {
-                biased;
-                _ = ctx.hand_back.notified() => None,
-                task = pubsub.next_task() => Some((task, permit)),
-                _ = &mut shutdown => break,
-            },
-        };
-        let Some((task, permit)) = task else {
-            // Unacknowledged messages go back to the broker only with the
-            // session, which the running tasks' messages are part of too.
-            info!("handing back unacknowledged uploads once running tasks are finished");
-            tokio::select! {
-                _ = drain(&mut running) => {}
-                _ = &mut shutdown => break,
-            }
-            if let Err(e) = pubsub.hand_back().await {
-                error!(error = format!("{e:#}"), "could not hand back uploads");
-            }
-            continue;
+        let task = tokio::select! {
+            task = pubsub.next_task() => task,
+            _ = &mut shutdown => break,
         };
         match task {
             Ok(task) => {
@@ -314,7 +297,7 @@ async fn handle_task<P: Publisher + Clone>(
                 error = format!("{e:#}"),
                 "accepted not confirmed: not starting, handing the upload back"
             );
-            return hand_back(&task, &ctx);
+            return hand_back(&task, &publisher, &ctx).await;
         };
         warn!(
             error = format!("{e:#}"),
@@ -346,7 +329,7 @@ async fn handle_task<P: Publisher + Clone>(
                     error = format!("{e:#}"),
                     "completed not confirmed: the input stays, handing the upload back"
                 );
-                return hand_back(&task, &ctx);
+                return hand_back(&task, &publisher, &ctx).await;
             }
             consume_input(&task, s).await;
             info!(
@@ -370,11 +353,11 @@ async fn handle_task<P: Publisher + Clone>(
                     error = format!("{e:#}"),
                     "failed not confirmed: handing the upload back"
                 );
-                hand_back(&task, &ctx);
+                hand_back(&task, &publisher, &ctx).await;
             }
         }
         Err(Ended::Cancelled) => {
-            warn!("task cancelled: the upload stays unacknowledged");
+            warn!("task cancelled: the asset server restarts it");
             task.ack.disarm();
             let mut m = status(StatusEvent::Failed);
             m.error = Some("cancelled".into());
@@ -383,11 +366,23 @@ async fn handle_task<P: Publisher + Clone>(
     }
 }
 
-/// Leaves the task's message unacknowledged and has the service start a new
-/// PubSub session, so the broker hands the message out again.
-fn hand_back(task: &Task, ctx: &Context) {
-    task.ack.disarm();
-    ctx.hand_back.notify_one();
+/// Publishes the task again, for any worker to take; its own message is
+/// acknowledged (by dropping the task) only after that. Until the broker
+/// confirms it, the task keeps its slot: this worker could not start another
+/// one either. A second shutdown signal gives up.
+async fn hand_back<P: Publisher>(task: &Task, publisher: &P, ctx: &Context) {
+    while let Err(e) = publisher.hand_back(task).await {
+        if ctx.cancel.load(Ordering::Relaxed) {
+            error!(input = %task.input, "upload not handed back: restart its job by hand if it stays Queued");
+            return task.ack.disarm();
+        }
+        warn!(
+            error = format!("{e:#}"),
+            "upload not handed back, trying again"
+        );
+        tokio::time::sleep(HAND_BACK_RETRY).await;
+    }
+    info!(input = %task.input, "upload handed back");
 }
 
 /// Probes the input, then runs its formats one after another. Returns the
@@ -646,11 +641,13 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
+    use tokio::sync::Notify;
+
     use crate::pubsub::Ack;
 
     const KEY: &str = "movies/The Matrix (1999)/matrix.mkv";
 
-    /// Which job events the broker confirms.
+    /// Which job events the broker confirms, and what it was sent.
     #[derive(Clone, Default)]
     struct Broker {
         refuse: Arc<Mutex<HashSet<&'static str>>>,
@@ -658,6 +655,12 @@ mod tests {
         /// What storage had deleted when each job event was published.
         deleted_at_publish: Arc<Mutex<Vec<usize>>>,
         storage: Arc<FakeStorage>,
+        /// How many tries to hand an upload back go unconfirmed.
+        hand_back_failures: Arc<AtomicUsize>,
+        handed_back: Arc<Mutex<Vec<Task>>>,
+        /// How many messages were acknowledged in all, and at each try to hand back.
+        acks: Arc<AtomicUsize>,
+        acks_at_hand_back: Arc<Mutex<Vec<usize>>>,
     }
 
     impl Broker {
@@ -696,20 +699,31 @@ mod tests {
             self.jobs.lock().unwrap().push(message.clone());
             Ok(())
         }
+
+        async fn hand_back(&self, task: &Task) -> Result<()> {
+            let acks = self.acks.load(Ordering::Relaxed);
+            self.acks_at_hand_back.lock().unwrap().push(acks);
+            let failures = self.hand_back_failures.load(Ordering::Relaxed);
+            if failures > 0 {
+                self.hand_back_failures
+                    .store(failures - 1, Ordering::Relaxed);
+                anyhow::bail!("no confirmation");
+            }
+            let mut task = task.clone();
+            task.ack = Ack::default();
+            self.handed_back.lock().unwrap().push(task);
+            Ok(())
+        }
     }
 
-    /// Hands out the given tasks, then tells the service to stop. Like the
-    /// broker, it hands a task out again after a hand-back if it was never
-    /// acknowledged: back to this worker once the confirmation path has
-    /// recovered, else (`recovers` false) to another worker, out of sight.
+    /// Hands out the given tasks, then tells the service to stop. Like
+    /// Mosquitto, it never hands out again what was left unacknowledged, only
+    /// what was published again: to this worker, with the confirmations
+    /// working again, or (`recovers` false) to another one, out of sight.
     struct FakePubSub {
         tasks: Vec<Task>,
         broker: Broker,
         drained: Arc<Notify>,
-        acks: Arc<AtomicUsize>,
-        /// Each task handed out (without its ack) and whether it was acknowledged.
-        handed_out: Vec<(Task, Arc<AtomicBool>)>,
-        hand_backs: Arc<AtomicUsize>,
         recovers: bool,
     }
 
@@ -721,13 +735,15 @@ mod tests {
         }
 
         async fn next_task(&mut self) -> Result<Task> {
-            match self.tasks.pop() {
+            let mut next = self.tasks.pop();
+            if next.is_none() && self.recovers {
+                next = self.broker.handed_back.lock().unwrap().pop();
+                self.broker.refuse.lock().unwrap().clear();
+            }
+            match next {
                 Some(mut task) => {
-                    let acked = Arc::new(AtomicBool::new(false));
-                    self.handed_out.push((task.clone(), acked.clone()));
-                    let acks = self.acks.clone();
+                    let acks = self.broker.acks.clone();
                     task.ack = Ack::new(move || {
-                        acked.store(true, Ordering::Relaxed);
                         acks.fetch_add(1, Ordering::Relaxed);
                     });
                     Ok(task)
@@ -744,19 +760,6 @@ mod tests {
         }
 
         async fn unregister(&mut self) -> Result<()> {
-            Ok(())
-        }
-
-        async fn hand_back(&mut self) -> Result<()> {
-            self.hand_backs.fetch_add(1, Ordering::Relaxed);
-            let unacked = self
-                .handed_out
-                .drain(..)
-                .filter(|(_, acked)| !acked.load(Ordering::Relaxed));
-            if self.recovers {
-                self.broker.refuse.lock().unwrap().clear();
-                self.tasks.extend(unacked.map(|(task, _)| task));
-            }
             Ok(())
         }
     }
@@ -794,8 +797,6 @@ mod tests {
     struct Bench {
         dir: std::path::PathBuf,
         broker: Broker,
-        acks: Arc<AtomicUsize>,
-        hand_backs: Arc<AtomicUsize>,
         /// Whether the broker confirms again after a hand-back.
         recovers: bool,
     }
@@ -834,8 +835,6 @@ mod tests {
                     storage,
                     ..Broker::default()
                 },
-                acks: Arc::new(AtomicUsize::new(0)),
-                hand_backs: Arc::new(AtomicUsize::new(0)),
                 recovers: false,
             }
         }
@@ -860,9 +859,6 @@ mod tests {
                 tasks: vec![task],
                 broker: self.broker.clone(),
                 drained: drained.clone(),
-                acks: self.acks.clone(),
-                handed_out: Vec::new(),
-                hand_backs: self.hand_backs.clone(),
                 recovers: self.recovers,
             };
             let settings = Settings {
@@ -903,12 +899,12 @@ mod tests {
                 .unwrap_or(0)
         }
 
-        fn acked(&self) -> bool {
-            self.acks.load(Ordering::Relaxed) > 0
+        fn acks(&self) -> usize {
+            self.broker.acks.load(Ordering::Relaxed)
         }
 
         fn hand_backs(&self) -> usize {
-            self.hand_backs.load(Ordering::Relaxed)
+            self.broker.acks_at_hand_back.lock().unwrap().len()
         }
 
         fn deleted(&self) -> Vec<(String, String, String)> {
@@ -955,7 +951,7 @@ mod tests {
             bench.deleted(),
             [("ingest".into(), KEY.into(), "e1".into())]
         );
-        assert!(bench.acked());
+        assert_eq!(bench.acks(), 1);
     }
 
     #[tokio::test]
@@ -977,10 +973,29 @@ mod tests {
         bench.run(bench.task(), MINUTES).await;
 
         assert_eq!(bench.ffmpeg_runs(), 0);
-        assert!(!bench.acked());
         assert!(bench.deleted().is_empty());
         assert!(bench.broker.events().is_empty());
-        assert_eq!(bench.hand_backs(), 1, "for another worker to take");
+        let handed_back = bench.broker.handed_back.lock().unwrap().clone();
+        assert_eq!(handed_back.len(), 1, "for another worker to take");
+        assert_eq!(handed_back[0].input, bench.task().input);
+        assert_eq!(bench.acks(), 1, "or the broker would hold it twice");
+    }
+
+    #[tokio::test]
+    async fn an_upload_is_acknowledged_only_after_its_hand_back_is_confirmed() {
+        let bench = Bench::new(WORKING_FFMPEG);
+        bench.broker.refuse("accepted");
+        bench.broker.hand_back_failures.store(2, Ordering::Relaxed);
+
+        bench.run(bench.task(), MINUTES).await;
+
+        assert_eq!(
+            *bench.broker.acks_at_hand_back.lock().unwrap(),
+            [0, 0, 0],
+            "tried until confirmed, unacknowledged"
+        );
+        assert_eq!(bench.broker.handed_back.lock().unwrap().len(), 1);
+        assert_eq!(bench.acks(), 1);
     }
 
     #[tokio::test]
@@ -995,11 +1010,11 @@ mod tests {
         assert_eq!(bench.broker.events(), ["accepted", "completed"]);
         assert_eq!(bench.ffmpeg_runs(), 2);
         assert_eq!(bench.deleted().len(), 1);
-        assert!(bench.acked());
+        assert_eq!(bench.acks(), 2);
     }
 
     #[tokio::test]
-    async fn an_unconfirmed_completed_keeps_the_input_and_leaves_the_upload_unacknowledged() {
+    async fn an_unconfirmed_completed_keeps_the_input_and_hands_the_upload_back() {
         let bench = Bench::new(WORKING_FFMPEG);
         bench.broker.refuse("completed");
 
@@ -1007,8 +1022,8 @@ mod tests {
 
         assert_eq!(bench.ffmpeg_runs(), 2);
         assert!(bench.deleted().is_empty());
-        assert!(!bench.acked());
         assert_eq!(bench.hand_backs(), 1);
+        assert_eq!(bench.acks(), 1);
     }
 
     #[tokio::test]
@@ -1025,7 +1040,7 @@ mod tests {
         assert!(error.contains("no progress"), "{error}");
         assert_eq!(bench.ffmpeg_runs(), 1, "stops at the first format");
         assert!(bench.deleted().is_empty(), "the input stays for a restart");
-        assert!(bench.acked());
+        assert_eq!(bench.acks(), 1);
     }
 
     #[tokio::test]

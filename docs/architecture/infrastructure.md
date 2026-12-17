@@ -42,7 +42,7 @@ Every topic the system uses:
 |---|---|---|
 | `dodoglass/ingest` | RustFS: a complete upload of `.mp4`, `.mov`, `.mkv` to `ingest` | transcoders (`$share/transcoders`), asset server (`$share/assets`) |
 | `dodoglass/jobs` | transcoder: `accepted`, `completed`, `failed`, each confirmed (QoS 1) | asset server |
-| `dodoglass/transcode` | asset server: restart `{bucket, key, etag}` | transcoders (`$share/transcoders`) |
+| `dodoglass/transcode` | asset server: restart `{bucket, key, etag}`; a transcoder handing an upload back | transcoders (`$share/transcoders`) |
 | `dodoglass/workers/<worker>` | transcoder: registration (retained); empty from its last will | asset server |
 | `dodoglass/status` | transcoder: progress, best-effort | anyone watching |
 
@@ -187,6 +187,8 @@ in an envelope of its own (`EventName`, `Key`, `object_name`, `bucket_name`).
   anonymous clients. Fine on a developer machine; a real deployment would use secrets from the
   environment and a broker with login and TLS.
 - **Lost events.** If the broker is down when a video is uploaded, the event can be lost. RustFS can
-  buffer events on disk (`RUSTFS_NOTIFY_MQTT_QUEUE_DIR_PRIMARY`); not configured yet. Job events
+  buffer events on disk (`RUSTFS_NOTIFY_MQTT_QUEUE_DIR_PRIMARY`); not configured yet. Uploads and
+  restarts published while no transcoder is connected, and those a transcoder held but had not
+  `accepted` when it died, are lost too (the job stays Queued; restart it by hand). Job events
   are not lost: the transcoder waits for their confirmation, and the asset server's persistent
   session keeps them while it is down.

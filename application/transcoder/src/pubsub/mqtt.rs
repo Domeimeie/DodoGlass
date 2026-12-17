@@ -5,7 +5,8 @@
 //!
 //! ```text
 //! $share/<group>/<topic>            ← subscribed: S3 events, each delivered to ONE worker of the group
-//! $share/<group>/<transcode topic>  ← subscribed: restarts {bucket, key, etag}, the same way
+//! $share/<group>/<transcode topic>  ← subscribed: restarts {bucket, key, etag}, the same way;
+//!                                     published: uploads this worker hands back
 //! <jobs topic>                      ← accepted, completed, failed (own connection, confirmed)
 //! <status topic>                    ← every status message, JSON
 //! <workers topic>/<worker>          ← retained registration; cleared on exit, by the broker
@@ -31,7 +32,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use dodoglass_ids::task_id_from_key;
 use rumqttc::Outgoing;
 use rumqttc::v5::mqttbytes::QoS;
-use rumqttc::v5::mqttbytes::v5::{LastWill, Packet, Publish};
+use rumqttc::v5::mqttbytes::v5::{LastWill, Packet, PubAckReason, Publish};
 use rumqttc::v5::{AsyncClient, Event, EventLoop, MqttOptions};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -72,15 +73,15 @@ pub struct MqttPubSub {
     worker: String,
     client: AsyncClient,
     eventloop: Option<EventLoop>,
-    /// Each task with the connection it came in on.
-    tasks_tx: mpsc::UnboundedSender<(u64, Task)>,
-    tasks_rx: mpsc::UnboundedReceiver<(u64, Task)>,
+    tasks_tx: mpsc::UnboundedSender<Task>,
+    tasks_rx: mpsc::UnboundedReceiver<Task>,
     /// Counts connections; an acknowledgement is only valid on the connection
     /// the message came in on (packet ids start over after a reconnect).
     connection: Arc<AtomicU64>,
     stopping: Arc<AtomicBool>,
     background: Option<JoinHandle<()>>,
     jobs: Arc<ConfirmedPublisher>,
+    hand_backs: Arc<ConfirmedPublisher>,
 }
 
 #[derive(Clone)]
@@ -89,6 +90,9 @@ pub struct MqttPublisher {
     topic: String,
     jobs: Arc<ConfirmedPublisher>,
     jobs_topic: String,
+    /// Not the job events' connection: that one failing is why uploads are handed back.
+    hand_backs: Arc<ConfirmedPublisher>,
+    transcode_topic: String,
 }
 
 impl MqttPubSub {
@@ -100,6 +104,11 @@ impl MqttPubSub {
             host.clone(),
             port,
             format!("{worker}-jobs"),
+        ));
+        let hand_backs = Arc::new(ConfirmedPublisher::new(
+            host.clone(),
+            port,
+            format!("{worker}-handback"),
         ));
         let mut options = MqttOptions::new(worker, host, port);
         options
@@ -131,6 +140,7 @@ impl MqttPubSub {
             stopping: Arc::new(AtomicBool::new(false)),
             background: None,
             jobs,
+            hand_backs,
         })
     }
 }
@@ -178,20 +188,13 @@ impl PubSub for MqttPubSub {
         Ok(())
     }
 
+    /// Also a task whose connection was lost meanwhile: the broker does not
+    /// hand its message out again.
     async fn next_task(&mut self) -> Result<Task> {
-        loop {
-            let (received_on, task) = self
-                .tasks_rx
-                .recv()
-                .await
-                .context("the MQTT connection was closed")?;
-            if received_on == self.connection.load(Ordering::Relaxed) {
-                return Ok(task);
-            }
-            // Its session is gone, so the broker hands it out again.
-            debug!(task = %task.id, "dropped: came in on an earlier connection");
-            task.ack.disarm();
-        }
+        self.tasks_rx
+            .recv()
+            .await
+            .context("the MQTT connection was closed")
     }
 
     fn publisher(&self) -> MqttPublisher {
@@ -200,6 +203,8 @@ impl PubSub for MqttPubSub {
             topic: self.settings.status_topic.clone(),
             jobs: self.jobs.clone(),
             jobs_topic: self.settings.jobs_topic.clone(),
+            hand_backs: self.hand_backs.clone(),
+            transcode_topic: self.settings.transcode_topic.clone(),
         }
     }
 
@@ -222,20 +227,6 @@ impl PubSub for MqttPubSub {
         }
         Ok(())
     }
-
-    /// Disconnects; the background task reconnects with a clean session.
-    /// A normal disconnect, so the last will (and with it the restart of
-    /// this worker's jobs) is not triggered.
-    async fn hand_back(&mut self) -> Result<()> {
-        // From here on, acknowledgements and queued tasks of the old session are void.
-        self.connection.fetch_add(1, Ordering::Relaxed);
-        self.client
-            .disconnect()
-            .await
-            .context("cannot end the MQTT session")?;
-        info!("MQTT session ended to hand back unacknowledged uploads");
-        Ok(())
-    }
 }
 
 impl Publisher for MqttPublisher {
@@ -256,7 +247,23 @@ impl Publisher for MqttPublisher {
     async fn publish_job(&self, message: &JobMessage) -> Result<()> {
         self.jobs
             .publish(&self.jobs_topic, serde_json::to_vec(message)?)
-            .await
+            .await?;
+        Ok(())
+    }
+
+    /// As a restart. Leaving the message unacknowledged would not do: when
+    /// its session ends, Mosquitto drops it instead of giving it to another
+    /// member of the group.
+    async fn hand_back(&self, task: &Task) -> Result<()> {
+        let restart = serde_json::to_vec(&task.input)?;
+        match self
+            .hand_backs
+            .publish(&self.transcode_topic, restart)
+            .await?
+        {
+            PubAckReason::NoMatchingSubscribers => bail!("no transcoder is subscribed"),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -266,7 +273,7 @@ struct Background {
     worker: String,
     registration: Vec<u8>,
     client: AsyncClient,
-    tasks: mpsc::UnboundedSender<(u64, Task)>,
+    tasks: mpsc::UnboundedSender<Task>,
     connection: Arc<AtomicU64>,
     stopping: Arc<AtomicBool>,
 }
@@ -386,7 +393,7 @@ impl Background {
                 size_mb = format!("{:.1}", object.size as f64 / 1e6),
                 "task received"
             );
-            if self.tasks.send((received_on, task)).is_err() {
+            if self.tasks.send(task).is_err() {
                 return; // the service is shutting down
             }
         }
@@ -440,7 +447,7 @@ mod tests {
 
     /// A background handler with a client that is never connected, and the
     /// receiving end of its task channel.
-    fn background() -> (Background, mpsc::UnboundedReceiver<(u64, Task)>, EventLoop) {
+    fn background() -> (Background, mpsc::UnboundedReceiver<Task>, EventLoop) {
         let settings = MqttSettings {
             broker: "mqtt://localhost:1883".into(),
             topic: "dodoglass/ingest".into(),
@@ -490,8 +497,7 @@ mod tests {
             None,
         ));
 
-        let (from_upload, from_restart) =
-            (tasks.try_recv().unwrap().1, tasks.try_recv().unwrap().1);
+        let (from_upload, from_restart) = (tasks.try_recv().unwrap(), tasks.try_recv().unwrap());
         for task in [&from_upload, &from_restart] {
             assert_eq!(task.id, "sample-de8f39c7");
             assert_eq!(
@@ -523,6 +529,60 @@ mod tests {
                 "$share/transcoders/dodoglass/transcode"
             ]
         );
+    }
+
+    /// Against a real Mosquitto (a throwaway one!):
+    /// TRANSCODER_TEST_MQTT=mqtt://localhost:18830 cargo test -- --ignored
+    ///
+    /// The only worker there is: were the upload not published again, the
+    /// broker would have nobody to give it to and drop it.
+    #[tokio::test]
+    #[ignore = "needs a running Mosquitto in TRANSCODER_TEST_MQTT"]
+    async fn an_upload_handed_back_is_handed_out_again() {
+        let broker = std::env::var("TRANSCODER_TEST_MQTT").expect("TRANSCODER_TEST_MQTT not set");
+        let root = format!("test-{}", std::process::id());
+        let settings = MqttSettings {
+            broker: broker.clone(),
+            topic: format!("{root}/ingest"),
+            transcode_topic: format!("{root}/transcode"),
+            jobs_topic: format!("{root}/jobs"),
+            group: "transcoders".into(),
+            status_topic: format!("{root}/status"),
+            workers_topic: format!("{root}/workers"),
+        };
+        let mut pubsub = MqttPubSub::new(settings.clone(), &format!("{root}-worker"), 1).unwrap();
+        let info = WorkerInfo {
+            id: format!("{root}-worker"),
+            pid: 0,
+            slots: 1,
+            started_ms: 0,
+            version: "",
+        };
+        pubsub.register(&info).await.unwrap();
+        let (host, port) = parse_broker(&broker).unwrap();
+        let uploader = ConfirmedPublisher::new(host, port, format!("{root}-uploader"));
+        let upload = include_bytes!("../../tests/fixtures/rustfs-event.json");
+        uploader
+            .publish(&settings.topic, upload.to_vec())
+            .await
+            .unwrap();
+
+        let next = Duration::from_secs(5);
+        let first = tokio::time::timeout(next, pubsub.next_task())
+            .await
+            .expect("the upload")
+            .unwrap();
+        pubsub.publisher().hand_back(&first).await.unwrap();
+        let expected = first.input.clone();
+        drop(first); // acknowledged: makes room for the next (one slot)
+        let again = tokio::time::timeout(next, pubsub.next_task())
+            .await
+            .expect("the upload again")
+            .unwrap();
+
+        assert_eq!(again.input, expected);
+        drop(again);
+        pubsub.unregister().await.unwrap();
     }
 
     #[test]

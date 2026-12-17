@@ -99,8 +99,9 @@ impl Ack {
         )))))))
     }
 
-    /// The message is never acknowledged, so the broker hands it out again
-    /// (to any worker) once this connection's session ends.
+    /// The message is never acknowledged. The broker may forget it with this
+    /// connection's session, so this does not get it handed out again: that
+    /// takes [`Publisher::hand_back`].
     pub fn disarm(&self) {
         if let Some(inner) = &self.0
             && let Ok(mut f) = inner.0.lock()
@@ -229,9 +230,6 @@ pub trait PubSub {
     fn publisher(&self) -> Self::Publisher;
     /// Remove this worker's registration.
     async fn unregister(&mut self) -> Result<()>;
-    /// End this worker's session and start a new one, so the broker hands
-    /// every message it left unacknowledged out again (to any worker).
-    async fn hand_back(&mut self) -> Result<()>;
 }
 
 /// Publishes status messages and job events.
@@ -240,6 +238,9 @@ pub trait Publisher {
     fn publish(&self, message: &StatusMessage) -> impl Future<Output = Result<()>> + Send;
     /// Reliable: returns `Ok` only once the broker confirmed the message.
     fn publish_job(&self, message: &JobMessage) -> impl Future<Output = Result<()>> + Send;
+    /// Publishes `task` again, for any worker (this one included) to take.
+    /// Reliable: returns `Ok` only once the broker has it for a worker.
+    fn hand_back(&self, task: &Task) -> impl Future<Output = Result<()>> + Send;
 }
 
 pub fn now_ms() -> u64 {

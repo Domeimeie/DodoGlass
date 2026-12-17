@@ -1,9 +1,9 @@
-//! Publishing with the broker's confirmation, for job events (ADR 0008:
-//! "no message, no work").
+//! Publishing with the broker's confirmation, for job events and for handing
+//! uploads back (ADR 0008: "no message, no work").
 //!
 //! rumqttc does not tell which PUBACK belongs to which publish call, only
-//! packet ids. So job events get a connection of their own (client id
-//! `<worker>-jobs`) on which they are the only QoS 1 messages, sent one at a
+//! packet ids. So each of the two gets a connection of its own (client ids
+//! `<worker>-jobs`, `<worker>-handback`) with no other QoS 1 messages, sent one at a
 //! time: the first publish the event loop reports after ours was handed over
 //! is ours, and its PUBACK is the confirmation. On a timeout or a lost
 //! connection the connection is dropped and a fresh one is made for the next
@@ -62,8 +62,9 @@ impl ConfirmedPublisher {
     }
 
     /// Publishes `payload` on `topic` with QoS 1 and returns once the broker
-    /// confirmed it, or with an error after [`CONFIRM_TIMEOUT`].
-    pub async fn publish(&self, topic: &str, payload: Vec<u8>) -> Result<()> {
+    /// confirmed it, or with an error after [`CONFIRM_TIMEOUT`]. The reason is
+    /// `Success`, or `NoMatchingSubscribers` if nobody received it.
+    pub async fn publish(&self, topic: &str, payload: Vec<u8>) -> Result<PubAckReason> {
         let mut slot = self.connection.lock().await;
         // Lost while idle: start over.
         if slot.as_ref().is_some_and(|c| c.background.is_finished()) {
@@ -98,7 +99,7 @@ impl ConfirmedPublisher {
     }
 }
 
-async fn send(connection: &mut Connection, topic: &str, payload: Vec<u8>) -> Result<()> {
+async fn send(connection: &mut Connection, topic: &str, payload: Vec<u8>) -> Result<PubAckReason> {
     while connection.events.try_recv().is_ok() {}
     connection
         .client
@@ -111,7 +112,7 @@ async fn send(connection: &mut Connection, topic: &str, payload: Vec<u8>) -> Res
             Some(Seen::Sent(pkid)) if ours.is_none() => ours = Some(pkid),
             Some(Seen::Confirmed(pkid, reason)) if Some(pkid) == ours => {
                 return match reason {
-                    PubAckReason::Success | PubAckReason::NoMatchingSubscribers => Ok(()),
+                    PubAckReason::Success | PubAckReason::NoMatchingSubscribers => Ok(reason),
                     reason => bail!("the broker refused the message: {reason:?}"),
                 };
             }
@@ -131,7 +132,7 @@ async fn report(mut eventloop: EventLoop, tx: mpsc::UnboundedSender<Seen>) {
             Ok(Event::Incoming(Packet::PubAck(ack))) => Seen::Confirmed(ack.pkid, ack.reason),
             Ok(_) => continue,
             Err(e) => {
-                warn!(error = %e, "MQTT connection for job events lost");
+                warn!(error = %e, "MQTT connection for confirmed messages lost");
                 let _ = tx.send(Seen::Lost(e.to_string()));
                 return;
             }
