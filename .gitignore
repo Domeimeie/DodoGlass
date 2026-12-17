@@ -1,3 +1,5 @@
 __pycache__/
+# Local settings (infra/.env: GATEWAY_LISTEN)
+.env
 # Claude Code: agent worktrees (project settings in .claude/ stay tracked)
 .claude/worktrees/

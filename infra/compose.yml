@@ -1,6 +1,6 @@
-# Local infrastructure for the transcoder: object storage (RustFS) and an MQTT broker (Mosquitto).
-# Start with: docker compose up   (from this folder)
-# The transcoder itself runs natively and reaches both through localhost.
+# Local infrastructure: object storage (RustFS), an MQTT broker (Mosquitto) and the gateway for the
+# frontends (Traefik). Start with: docker compose up   (from this folder)
+# The transcoder and the asset server run natively and reach the first two through localhost.
 services:
   mosquitto:
     image: eclipse-mosquitto:2.1.2-alpine
@@ -27,7 +27,22 @@ services:
       - rustfs-data:/data
     depends_on: [mosquitto]
 
-  # Runs once and exits: creates the buckets and the event rules (infra/init.sh).
+  # The frontends' one address: the read API and the finished videos (ADR 0010).
+  gateway:
+    image: traefik:v3.8.2
+    ports:
+      # Open to the home network. Only this computer: GATEWAY_LISTEN=127.0.0.1:8088 in infra/.env
+      - "${GATEWAY_LISTEN:-8088}:8088"
+    environment:
+      # The asset server runs natively, on the host
+      ASSET_SERVER_URL: ${GATEWAY_ASSET_SERVER_URL:-http://host.docker.internal:8090}
+    extra_hosts:
+      # Docker Desktop knows this name anyway; Docker Engine does not
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./gateway:/etc/traefik:ro,Z
+
+  # Runs once and exits: creates the buckets, the event rules and the read policy (infra/init.sh).
   # Uses the AWS CLI image, so the host needs no S3 client installed.
   init:
     image: amazon/aws-cli:2.39.5
@@ -40,6 +55,7 @@ services:
     volumes:
       - ./init.sh:/init/init.sh:ro,Z
       - ./ingest-notification.json:/init/ingest-notification.json:ro,Z
+      - ./final-read-policy.json:/init/final-read-policy.json:ro,Z
     depends_on: [rustfs]
     restart: "no"
 

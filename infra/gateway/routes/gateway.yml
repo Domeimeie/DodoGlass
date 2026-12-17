@@ -1,0 +1,44 @@
+# What the gateway lets through (ADR 0010). An allowlist: anything without a router here is a 404.
+#
+# Traefik resolves `..`, `//` and needlessly encoded letters before it looks at the rules. Every
+# path segment must then consist of letters, digits, `.`, `_` and `-` and not start with a dot, so
+# no encoded character reaches a service that might read it differently.
+#
+# A middleware for a whole group (such as a login) goes first in that router's `middlewares`.
+http:
+  routers:
+    catalogue:
+      rule: "(Method(`GET`) || Method(`HEAD`)) && PathRegexp(`^/api/(movies|shows|images)(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$`)"
+      middlewares:
+        - strip-api
+      service: asset-server
+
+    videos:
+      rule: "(Method(`GET`) || Method(`HEAD`)) && PathRegexp(`^/final(/[A-Za-z0-9_-][A-Za-z0-9._-]*)+$`)"
+      middlewares:
+        - read-anonymously
+      service: rustfs
+
+  middlewares:
+    strip-api:
+      stripPrefix:
+        prefixes: ["/api"]
+
+    # RustFS takes any Authorization header for an S3 signature. Without it, only the public read
+    # policy of `final` counts (../../final-read-policy.json).
+    read-anonymously:
+      headers:
+        customRequestHeaders:
+          Authorization: ""
+
+  services:
+    asset-server:
+      loadBalancer:
+        servers:
+          - url: '{{ env "ASSET_SERVER_URL" }}'
+
+    rustfs:
+      loadBalancer:
+        passHostHeader: false
+        servers:
+          - url: "http://rustfs:9000"

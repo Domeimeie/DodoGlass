@@ -2,7 +2,7 @@ version: '3'
 
 tasks:
   up:
-    desc: Start RustFS + Mosquitto in the background and set up buckets and the event rule
+    desc: Start RustFS, Mosquitto and the gateway in the background; set up buckets, event rule and read policy
     cmds:
       - docker compose up -d
       - docker compose logs init --follow --no-log-prefix
@@ -20,14 +20,19 @@ tasks:
       - task: up
 
   logs:
-    desc: Follow the logs of RustFS and Mosquitto
+    desc: Follow the logs of RustFS, Mosquitto and the gateway
     cmds:
-      - docker compose logs --follow rustfs mosquitto
+      - docker compose logs --follow rustfs mosquitto gateway
 
   ps:
     desc: Show which containers are running
     cmds:
       - docker compose ps --all
+
+  check-gateway:
+    desc: Check what the running gateway lets through and what it refuses (needs a Movie with a video in the catalogue)
+    cmds:
+      - ./check-gateway.sh
 
   watch:
     desc: Print every MQTT message on the dodoglass/ topics (needs mosquitto_sub, or uses the container's)

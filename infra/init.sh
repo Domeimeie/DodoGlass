@@ -44,3 +44,8 @@ echo "event rule on ingest: set (.mp4 .mov .mkv -> MQTT topic dodoglass/ingest)"
 aws s3api put-bucket-notification-configuration --bucket final \
     --notification-configuration '{}'
 echo "event rule on final: none"
+
+# Finished videos are public: the gateway passes players straight to them (ADR 0010). Reading a
+# file whose key is known, nothing else: no listing, no writing. Replaces the bucket's policy.
+aws s3api put-bucket-policy --bucket final --policy file:///init/final-read-policy.json
+echo "policy on final: anyone may read"

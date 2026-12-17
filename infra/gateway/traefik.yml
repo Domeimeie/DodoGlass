@@ -1,0 +1,13 @@
+# The gateway's start-up settings. What it lets through: routes/gateway.yml.
+# No `api` section, so the dashboard is off.
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+entryPoints:
+  web:
+    address: ":8088"
+
+providers:
+  file:
+    directory: /etc/traefik/routes
