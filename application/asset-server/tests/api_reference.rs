@@ -24,11 +24,33 @@ async fn api_docs_is_an_interactive_page_of_the_spec() {
 
     assert_eq!(status, 200);
     assert!(content_type.unwrap().starts_with("text/html"));
-    assert!(page.contains("@scalar/api-reference"), "Scalar: {page}");
     assert!(
         page.contains("/admin/unassigned-media-files/{id}/attach"),
         "with the spec"
     );
+}
+
+/// The page works without internet: its script comes from the asset server.
+#[tokio::test]
+async fn api_docs_references_no_other_host() {
+    let app = TestApp::start().await;
+
+    let (_, _, body) = app.get_bytes("/api-docs").await;
+    let page = String::from_utf8(body).unwrap();
+    let (before_spec, rest) = page
+        .split_once(r#"type="application/json">"#)
+        .expect("the spec, embedded");
+    let (_, after_spec) = rest.split_once("</script>").unwrap();
+    for html in [before_spec, after_spec] {
+        assert!(!html.contains("//"), "another host: {html}");
+    }
+
+    let (_, src) = after_spec.split_once(r#"<script src=""#).expect("a script");
+    let (src, _) = src.split_once('"').unwrap();
+    let (status, content_type, script) = app.get_bytes(src).await;
+    assert_eq!(status, 200, "{src}");
+    assert_eq!(content_type.as_deref(), Some("text/javascript"));
+    assert!(script.len() > 1_000_000, "{src}: {} bytes", script.len());
 }
 
 #[tokio::test]

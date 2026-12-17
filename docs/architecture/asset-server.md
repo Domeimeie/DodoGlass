@@ -292,8 +292,8 @@ erDiagram
 
 **Reference:** `GET /api-docs` (<http://127.0.0.1:8090/api-docs> in development) lists every
 endpoint with its parameters, bodies, answers and status codes, and tries them out. It is generated
-from the handlers (OpenAPI, also at `GET /openapi.json`); clippy rejects a route missing from it.
-`GET /` is a start page linking it and the lists.
+from the handlers (OpenAPI, also at `GET /openapi.json`); clippy rejects a route
+missing from it. The page needs no internet. `GET /` is a start page linking it and the lists.
 
 | Part | Who uses it | What it shows |
 |---|---|---|

@@ -54,7 +54,7 @@ Tasks (`go-task <name>` here, `go-task asset-server:<name>` from the root): `tes
 | `reconcile.rs` | manifests in `final` → Missing or Ready again |
 | `queue/` | the TMDB queue (ADR 0007): jobs by priority (`mod.rs`), the worker and the rating sweep (`worker.rs`), the rate limiter (`limiter.rs`) |
 | `matcher/` | TMDB lookups and image downloads (`mod.rs`), one queue job (`jobs.rs`), Ratings (`ratings.rs`), the lookups an admin asks for (`admin.rs`) |
-| `http/` | axum routes per part of the API, merged in `mod.rs`; the start page (`index.rs`); the API reference (`api_docs.rs`). Handlers take `State<Catalogue>`, or `State<Matcher>` for TMDB (the admin's: ahead of queued jobs). Admin routes in `http/admin/`: add a module and merge its `routes()` in `admin/mod.rs` |
+| `http/` | axum routes per part of the API, merged in `mod.rs`; the start page (`index.rs`); the API reference (`api_docs.rs`; Scalar's script is embedded, [`vendor/scalar/`](vendor/scalar/README.md)). Handlers take `State<Catalogue>`, or `State<Matcher>` for TMDB (the admin's: ahead of queued jobs). Admin routes in `http/admin/`: add a module and merge its `routes()` in `admin/mod.rs` |
 | `app.rs` | builds everything; used by `main.rs` and the tests |
 | `db.rs`, `migrations/` | SQLite connection, portable-SQL migrations (ADR 0002) |
 
