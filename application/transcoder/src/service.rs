@@ -512,7 +512,9 @@ where
                 Ok(n) => info!(format = label, deleted = n, "removed earlier output"),
                 Err(e) => return Err(failed(format!("{e:#}"))),
             }
-            uploads.forget(&prefix);
+        }
+        if let Output::Bucket(uploads) = &s.output {
+            uploads.open(&prefix);
         }
         info!(format = label, "job started");
         let mut m = status(StatusEvent::JobStarted);
@@ -524,13 +526,13 @@ where
         // `stall_timeout`: dropping `run` kills ffmpeg.
         let job_started = Instant::now();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut run = pin!(runner::run_job(
+        let mut run = Box::pin(runner::run_job(
             &s.tools.ffmpeg,
             index,
             job,
             &tx,
             &ctx.cancel,
-            true
+            true,
         ));
         let mut tail = VecDeque::with_capacity(STDERR_TAIL);
         let mut next_quarter = 25.0;
@@ -579,6 +581,8 @@ where
             }
         };
 
+        drop(run);
+
         let took_s = format!("{:.1}", job_started.elapsed().as_secs_f64());
         let mut outcome = outcome;
         if let (Outcome::Done, Output::Bucket(uploads)) = (&outcome, &s.output) {
@@ -611,6 +615,11 @@ where
                 Some(Ok(())) => {}
                 Some(Err(e)) => outcome = Outcome::Failed(format!("{e:#}")),
             }
+        }
+        // Before `failed` goes out: the next attempt may start right after it,
+        // here or on another worker, and must not get files of this one.
+        if let (false, Output::Bucket(uploads)) = (outcome == Outcome::Done, &s.output) {
+            uploads.abort(&prefix).await;
         }
         match outcome {
             Outcome::Done => {
@@ -896,6 +905,8 @@ mod tests {
         Stored,
         Fail,
         Hang,
+        /// Stored, but only after a second.
+        Slow,
         /// Reported as stored, but not there.
         Lose,
     }
@@ -911,6 +922,10 @@ mod tests {
                     Uploads::Stored => self.stored.lock().unwrap().push(key.to_string()),
                     Uploads::Fail => anyhow::bail!("storage is down"),
                     Uploads::Hang => std::future::pending().await,
+                    Uploads::Slow => {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        self.stored.lock().unwrap().push(key.to_string());
+                    }
                     Uploads::Lose => {}
                 }
                 Ok(())
@@ -1335,6 +1350,32 @@ mod tests {
         assert_eq!(bench.broker.events(), ["accepted"]);
         assert!(bench.deleted().is_empty());
         assert_eq!(bench.acks(), 0);
+    }
+
+    /// Issue #31: a late file could end up among those of the next attempt.
+    #[tokio::test]
+    async fn nothing_is_stored_any_more_once_an_attempt_was_given_up() {
+        let fails = format!("{WORKING_FFMPEG}\nexit 1");
+        let hangs = format!("{WORKING_FFMPEG}\n{HANGING_FFMPEG}");
+        let stall = Duration::from_millis(500);
+        for (why, ffmpeg, stall_timeout, cancel) in [
+            ("ffmpeg fails", fails.as_str(), MINUTES, false),
+            ("ffmpeg hangs", hangs.as_str(), stall, false),
+            ("storage stalls", WORKING_FFMPEG, stall, false),
+            ("shutdown", WORKING_FFMPEG, MINUTES, true),
+        ] {
+            let mut bench = Bench::new(ffmpeg);
+            bench.to_bucket = true;
+            bench.cancel_while_uploading = cancel;
+            let storage = bench.broker.storage.clone();
+            *storage.uploads.lock().unwrap() = Uploads::Slow;
+
+            bench.run(bench.task(), stall_timeout).await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+
+            assert!(!bench.broker.events().contains(&"completed".into()));
+            assert_eq!(*storage.stored.lock().unwrap(), [""; 0], "{why}");
+        }
     }
 
     #[tokio::test]

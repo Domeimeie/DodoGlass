@@ -170,6 +170,10 @@ A **task**, as the mock takes it (over MQTT it is made from the
 - **Manifest check:** `hls/master.m3u8` or `dash/manifest.mpd` must be in the output (bucket or
   folder), or the task ends `failed`. A lookup without an answer is tried 3 times, 3 s apart. The
   segments a manifest lists are not checked.
+- **Giving up:** an attempt that fails or is cancelled first aborts its uploads (`abort`), so that
+  no late file lands among those of the next attempt, on any worker. Files not yet on their way to
+  the bucket are dropped, the others get 5 s to finish: the storage might still carry out a request
+  that was cut off. Uploads of other tasks and formats go on.
 - **Restarts** from `dodoglass/transcode` come in the same subscription group as the uploads and
   are handled exactly like them.
 - **The worker id** is the same in the job events and in `dodoglass/workers/<worker>`, whose last
