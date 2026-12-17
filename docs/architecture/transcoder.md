@@ -142,9 +142,9 @@ A **task**, as the mock takes it (over MQTT it is made from the
 
 **No message, no work** (ADR 0008). The order of one task:
 
-| Step | Without the broker's confirmation |
+| Step | Without the broker's confirmation (tried twice more, after 5 s and 20 s) |
 |---|---|
-| 1. publish `accepted` on `dodoglass/jobs` | tried twice more (after 5 s, 20 s); then not started, the upload is handed back |
+| 1. publish `accepted` on `dodoglass/jobs` | not started, the upload is handed back |
 | 2. each format: transcode, wait until its output is stored, check that its manifest is there | |
 | 3. publish `completed` (or `failed`) | the input stays, the upload is handed back |
 | 4. delete the input, acknowledge the upload message | |

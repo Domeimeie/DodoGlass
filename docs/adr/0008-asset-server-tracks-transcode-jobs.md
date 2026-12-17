@@ -20,8 +20,8 @@ transcoder stays completely stateless.
 3. **Finish:** with the output complete (every file stored, the manifests looked up in `final`), the
    transcoder publishes `completed` (input key and eTag, manifests) on `dodoglass/jobs` and waits
    for the confirmation; only then does it delete the input and acknowledge the upload (without it,
-   it hands the upload back). The job becomes **Done**, the Media file **Ready**, and the asset
-   server goes on as before (placement, TMDB queue).
+   also after two retries, it hands the upload back). The job becomes **Done**, the Media file
+   **Ready**, and the asset server goes on as before (placement, TMDB queue).
 4. **Crash:** each transcoder registers with a last will. When a transcoder dies or loses its
    connection, the broker publishes the will, and the asset server restarts every job Running on that
    worker by publishing a task on `dodoglass/transcode`, which the transcoders also take. A job whose

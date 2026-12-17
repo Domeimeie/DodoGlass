@@ -36,9 +36,9 @@ use crate::upload::UploadServer;
 /// How many of ffmpeg's last log lines to keep for the error message of a failed job.
 const STDERR_TAIL: usize = 15;
 
-/// How long to wait before each new try of an unconfirmed `accepted`;
-/// after the last one the upload is handed back.
-const ACCEPTED_RETRIES: [Duration; 2] = if cfg!(test) {
+/// How long to wait before each new try of an unconfirmed job event; after
+/// the last one the upload is handed back.
+const JOB_EVENT_RETRIES: [Duration; 2] = if cfg!(test) {
     [Duration::from_millis(10); 2]
 } else {
     [Duration::from_secs(5), Duration::from_secs(20)]
@@ -318,21 +318,13 @@ async fn handle_task<P: Publisher + Clone>(
     };
 
     // No message, no work.
-    let mut retries = ACCEPTED_RETRIES.iter();
-    while let Err(e) = publisher.publish_job(&job(JobEvent::Accepted)).await {
-        let Some(delay) = retries.next() else {
-            error!(
-                input = %task.input,
-                error = format!("{e:#}"),
-                "accepted not confirmed: not starting, handing the upload back"
-            );
-            return hand_back(&task, &publisher, &ctx).await;
-        };
-        warn!(
+    if let Err(e) = publish_job(&publisher, &job(JobEvent::Accepted), &ctx).await {
+        error!(
+            input = %task.input,
             error = format!("{e:#}"),
-            "accepted not confirmed, trying again"
+            "accepted not confirmed: not starting, handing the upload back"
         );
-        tokio::time::sleep(*delay).await;
+        return hand_back(&task, &publisher, &ctx).await;
     }
     let started = Instant::now();
     info!(input = %task.input, "task accepted");
@@ -350,10 +342,8 @@ async fn handle_task<P: Publisher + Clone>(
 
     match transcode(&task, &publish, &status, &ctx).await {
         Ok(manifests) => {
-            if let Err(e) = publisher
-                .publish_job(&job(JobEvent::Completed { manifests }))
-                .await
-            {
+            let completed = job(JobEvent::Completed { manifests });
+            if let Err(e) = publish_job(&publisher, &completed, &ctx).await {
                 error!(
                     error = format!("{e:#}"),
                     "completed not confirmed: the input stays, handing the upload back"
@@ -374,10 +364,8 @@ async fn handle_task<P: Publisher + Clone>(
             m.format = format;
             m.error = Some(reason.clone());
             publish(m).await;
-            if let Err(e) = publisher
-                .publish_job(&job(JobEvent::Failed { error: reason }))
-                .await
-            {
+            let failed = job(JobEvent::Failed { error: reason });
+            if let Err(e) = publish_job(&publisher, &failed, &ctx).await {
                 error!(
                     error = format!("{e:#}"),
                     "failed not confirmed: handing the upload back"
@@ -391,6 +379,33 @@ async fn handle_task<P: Publisher + Clone>(
             let mut m = status(StatusEvent::Failed);
             m.error = Some("cancelled".into());
             publish(m).await;
+        }
+    }
+}
+
+/// Publishes a job event until it is confirmed, at most three times: without
+/// the confirmation the work already done is thrown away. The asset server
+/// handles an event that arrives twice. Cancelling ends the retries.
+async fn publish_job<P: Publisher>(
+    publisher: &P,
+    message: &JobMessage,
+    ctx: &Context,
+) -> Result<()> {
+    let mut retries = JOB_EVENT_RETRIES.iter();
+    loop {
+        let Err(e) = publisher.publish_job(message).await else {
+            return Ok(());
+        };
+        let Some(delay) = retries.next() else {
+            return Err(e);
+        };
+        warn!(
+            error = format!("{e:#}"),
+            "job event not confirmed, trying again"
+        );
+        let waited = ctx.unless_cancelled(tokio::time::sleep(*delay)).await;
+        if waited.is_none() {
+            return Err(e);
         }
     }
 }
@@ -708,7 +723,6 @@ mod tests {
     //! deletes.
 
     use super::*;
-    use std::collections::HashSet;
     use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
@@ -724,7 +738,9 @@ mod tests {
     /// Which job events the broker confirms, and what it was sent.
     #[derive(Clone, Default)]
     struct Broker {
-        refuse: Arc<Mutex<HashSet<&'static str>>>,
+        /// How many more times it does not confirm an event.
+        refuse: Arc<Mutex<HashMap<&'static str, usize>>>,
+        tries: Arc<Mutex<Vec<&'static str>>>,
         jobs: Arc<Mutex<Vec<JobMessage>>>,
         /// What storage had deleted when each job event was published.
         deleted_at_publish: Arc<Mutex<Vec<usize>>>,
@@ -741,7 +757,17 @@ mod tests {
 
     impl Broker {
         fn refuse(&self, event: &'static str) {
-            self.refuse.lock().unwrap().insert(event);
+            self.refuse_times(event, usize::MAX);
+        }
+
+        fn refuse_times(&self, event: &'static str, times: usize) {
+            self.refuse.lock().unwrap().insert(event, times);
+        }
+
+        /// How often `event` was published, confirmed or not.
+        fn tries(&self, event: &str) -> usize {
+            let tries = self.tries.lock().unwrap();
+            tries.iter().filter(|e| **e == event).count()
         }
 
         fn events(&self) -> Vec<String> {
@@ -765,7 +791,11 @@ mod tests {
 
         async fn publish_job(&self, message: &JobMessage) -> Result<()> {
             let name = event_name(&message.event);
-            if self.refuse.lock().unwrap().contains(name) {
+            self.tries.lock().unwrap().push(name);
+            if let Some(times) = self.refuse.lock().unwrap().get_mut(name)
+                && *times > 0
+            {
+                *times -= 1;
                 anyhow::bail!("no confirmation");
             }
             self.deleted_at_publish
@@ -1197,8 +1227,36 @@ mod tests {
 
         assert_eq!(bench.ffmpeg_runs(), 2);
         assert!(bench.deleted().is_empty());
+        assert_eq!(bench.broker.tries("completed"), 3);
         assert_eq!(bench.hand_backs(), 1);
         assert_eq!(bench.acks(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_completed_whose_confirmation_is_lost_once_is_published_again() {
+        let bench = Bench::new(WORKING_FFMPEG);
+        bench.broker.refuse_times("completed", 1);
+
+        bench.run(bench.task(), MINUTES).await;
+
+        assert_eq!(bench.broker.events(), ["accepted", "completed"]);
+        assert_eq!(bench.ffmpeg_runs(), 2, "one per format");
+        assert_eq!(bench.hand_backs(), 0);
+        // Nothing was deleted yet when `completed` was confirmed.
+        assert_eq!(*bench.broker.deleted_at_publish.lock().unwrap(), [0, 0]);
+        assert_eq!(bench.deleted().len(), 1);
+        assert_eq!(bench.acks(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_whose_confirmation_is_lost_once_is_published_again() {
+        let bench = Bench::new("exit 1");
+        bench.broker.refuse_times("failed", 1);
+
+        bench.run(bench.task(), MINUTES).await;
+
+        assert!(bench.failure().contains("ffmpeg failed"));
+        assert_eq!(bench.hand_backs(), 0);
     }
 
     #[tokio::test]
