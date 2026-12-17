@@ -136,8 +136,10 @@ What `TestApp` offers:
 - **Background worker:** `spawn_tmdb_worker()` starts the worker `serve` runs, so the queue is
   worked off without `drain_tmdb_queue()`; `until_idle()` waits until it (and every other task)
   waits for the test. The test must be `#[tokio::test(start_paused = true)]`: tokio's clock then
-  moves only when nothing runs, so this waits for no real time. A worker that never goes idle
-  (e.g. TMDB unreachable, retrying on the fake clock) hangs `until_idle()`: drain instead.
+  moves only when nothing runs, so this waits for no real time. It fails after 10 s of real time
+  (the paused clock stands still while anything runs) if the asset server never goes idle: a task
+  keeps waking itself, or TMDB is unreachable and the worker retries on the fake clock (drain
+  instead).
 - **Settings:** `TestApp::start_with(|config| config.tmdb_concurrency = 1)` changes the
   `app::Config` (also `tmdb_rate`, `rating_max_age`); `start()` uses the defaults. With one request
   at a time, `asked()` is exactly the order of the jobs.

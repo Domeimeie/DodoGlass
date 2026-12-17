@@ -27,6 +27,7 @@ pub mod tmdb;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,6 +55,9 @@ const RUSTFS_EVENT: &str = include_str!("../../../transcoder/tests/fixtures/rust
 
 /// The worker [`TestApp::finish_transcode`] runs on.
 pub const WORKER: &str = "transcoder-1";
+
+/// How long [`TestApp::until_idle`] waits (real time) before it fails.
+const IDLE_WITHIN: Duration = Duration::from_secs(10);
 
 pub struct TestApp {
     app: App,
@@ -349,8 +353,31 @@ impl TestApp {
     /// `#[tokio::test(start_paused = true)]`: tokio's clock then moves only
     /// when nothing is left to run (on the blocking pool, where the
     /// database runs, neither), so this returns without real time passing.
+    ///
+    /// Panics if the asset server is still busy after [`IDLE_WITHIN`].
     pub async fn until_idle(&self) {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        self.until_idle_within(IDLE_WITHIN).await;
+    }
+
+    /// [`until_idle`](Self::until_idle) with another limit, in real time:
+    /// tokio's paused clock stands still while anything runs, so a timeout
+    /// on it would never fire. The limit is kept by a thread of its own, as
+    /// a timer task would itself keep the runtime from being idle.
+    pub async fn until_idle_within(&self, limit: Duration) {
+        let (expired, timeout) = tokio::sync::oneshot::channel();
+        let (_idle, stop) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if stop.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+                let _ = expired.send(());
+            }
+        });
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            Ok(()) = timeout => panic!(
+                "the asset server did not go idle within {limit:?}: a task keeps waking itself, \
+                 or keeps retrying on the fake clock (TMDB unreachable: use drain_tmdb_queue)"
+            ),
+        }
     }
 
     /// One rating sweep: queues every Rating older than the maximum age

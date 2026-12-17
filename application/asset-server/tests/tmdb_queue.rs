@@ -407,3 +407,16 @@ async fn the_background_worker_looks_up_each_movie_as_it_is_placed() {
         ]
     );
 }
+
+/// With TMDB unreachable the worker retries on the fake clock, which each wait moves forward: it
+/// never goes idle.
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "the asset server did not go idle")]
+async fn waiting_for_a_worker_that_never_goes_idle_fails() {
+    let app = one_at_a_time().await;
+    app.tmdb.set_unreachable(true);
+    app.finish_transcode(MATRIX).await;
+    app.spawn_tmdb_worker();
+
+    app.until_idle_within(Duration::from_millis(200)).await;
+}
